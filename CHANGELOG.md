@@ -2,6 +2,11 @@
 
 Pi shows the entries newer than the version you last saw on its next launch after an update.
 
+## [Unreleased]
+
+- `/optchat merge` merges the current session into the profile's shared memory right away, so another session opened
+  afterwards knows its history without waiting for this one to close or go idle.
+
 ## [0.11.4] - 2026-11-17
 
 First release on npm, as `@biowaffeln/pi-optchat`. If you installed from git, switch with

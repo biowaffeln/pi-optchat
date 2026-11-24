@@ -117,6 +117,24 @@ test('a branch can merge while idle and again later; each merge adds only what i
   } finally { await a.memory.close(); await a.release(); }
 });
 
+test('a merge asked for by hand says so in its note, and a second one adds nothing', async () => {
+  const profile = home();
+  await trunkWith(profile, 2);
+  const a = await branch(profile), b = await branch(profile, '/work/b');
+  try {
+    // b merges first, so a's block sits after it and gets a note saying where it came from.
+    b.memory.append('user', long('b first'));
+    await mergeBranch(profile, b.dir, b.info, b.memory.root, b.memory.tree.values(), 'idle', silent);
+    a.memory.append('user', long('shared now'));
+    const first = await mergeBranch(profile, a.dir, a.info, a.memory.root, a.memory.tree.values(), 'manual', silent);
+    assert.equal(first.added, 1);
+    const note = trunkLog(profile).find(e => e.kind === 'note' && e.text.startsWith('Another session'));
+    assert.ok(note?.text.endsWith('were merged on request (/optchat merge).'), note?.text);
+    const again = await mergeBranch(profile, a.dir, a.info, a.memory.root, a.memory.tree.values(), 'manual', silent);
+    assert.equal(again.added, 0);
+  } finally { await a.memory.close(); await b.memory.close(); await a.release(); await b.release(); }
+});
+
 test('a branch whose Pi died is merged as interrupted the next time the profile opens, with its unlogged input', async () => {
   const profile = home();
   await trunkWith(profile, 3);

@@ -42,7 +42,7 @@ export function planUndo(memory: Memory, from: number): UndoPlan | string {
   const root = memory.root;
   const at = root.findLastIndex(typed);
   if (at < 0) return 'Nothing to undo: this chat has no message of yours yet.';
-  if (at < from) return 'Nothing to undo: your last message is already in the profile\'s shared memory (merged when idle, or as this session caught up with the others), so it stays.';
+  if (at < from) return 'Nothing to undo: your last message is already in the profile\'s shared memory (merged when idle, by /optchat merge, or as this session caught up with the others), so it stays.';
   const line = memory.covering(at);
   if (line && line.l > 0) return 'Your last message is already folded into a summary line of the memory view, so it can\'t be taken back on its own.';
   const tail = root.slice(at + 1);

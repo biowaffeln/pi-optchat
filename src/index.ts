@@ -764,6 +764,17 @@ export default function optchat(pi: ExtensionAPI) {
       return showSettings(ctx, settingsOptions(ctx, a));
     }
     if (action === 'undo') return undo(ctx);
+    if (action === 'merge') {
+      const a = required();
+      // Same guards as the idle merge: never mid-turn, mid-import or mid-undo, so the trunk gets whole exchanges.
+      if (!ctx.isIdle() || runStarted || importing || undoing) throw new Error('Wait for the current turn to finish, then run /optchat merge.');
+      flush();
+      const result = await merge(a, 'manual', warning => ctx.ui.notify(warning, 'warning'));
+      ctx.ui.notify(result.added
+        ? `OptChat merged ${result.added} messages into ${a.name}'s shared memory. New sessions on ${a.name} see them; /undo can no longer take them back.`
+        : `Nothing new to merge: ${a.name}'s shared memory already has everything this session said.`, 'info');
+      status(ctx); return;
+    }
     if (action === 'model') return pickModel(ctx, 'compactor');
     if (action === 'agents model') return pickModel(ctx, 'subagent');
     if (action === 'agents' || action === 'usage' || action === 'activity') return inspect(ctx, action);
@@ -847,7 +858,7 @@ export default function optchat(pi: ExtensionAPI) {
     handler: async (_args, ctx) => { try { await undo(ctx); } catch (error) { ctx.ui.notify(errorText(error), 'error'); } },
   });
   pi.registerCommand('optchat', { description: 'OptChat profiles, settings, models, agents, instructions, memory browser, and imports',
-    getArgumentCompletions: prefix => ['profile', 'settings', 'model', 'agents', 'agents model', 'usage', 'activity', 'instructions', 'browse', 'import', 'undo'].filter(s => s.startsWith(prefix)).map(value => ({ value, label: value })),
+    getArgumentCompletions: prefix => ['profile', 'settings', 'model', 'agents', 'agents model', 'usage', 'activity', 'instructions', 'browse', 'merge', 'import', 'undo'].filter(s => s.startsWith(prefix)).map(value => ({ value, label: value })),
     handler: async (args, ctx) => { try { await command(args, ctx); } catch (error) { ctx.ui.notify(errorText(error), 'error'); } },
   });
 }

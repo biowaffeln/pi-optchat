@@ -41,7 +41,7 @@ export interface BranchInfo {
   /** Set when the branch asked to close, so a merge that failed after it is finished as a close, not as a crash. */
   closing?: boolean;
 }
-export type MergeReason = 'close' | 'idle' | 'rebase' | 'interrupted';
+export type MergeReason = 'close' | 'idle' | 'manual' | 'rebase' | 'interrupted';
 export interface MergeResult { added: number; at: number; length: number; moved: boolean; copied: number }
 
 const BRANCHES = 'branches';
@@ -196,7 +196,7 @@ export async function mergeBranch(profile: string, dir: string, info: BranchInfo
     const moved = pending.length > 0 && at !== merged;
     if (moved) {
       const last = pending.at(-1)!;
-      append('note', `Another session's messages follow: branch ${info.id}, in ${info.cwd}, started ${when(info.created)}. Its ${pending.length} messages from ${when(pending[0].date)} to ${when(last.date)} ran alongside the ones above and were merged ${reason === 'close' ? 'when it closed' : reason === 'idle' ? 'while it was idle' : reason === 'rebase' ? 'as it caught up with the others' : 'after it stopped unexpectedly'}.`, pending[0].date);
+      append('note', `Another session's messages follow: branch ${info.id}, in ${info.cwd}, started ${when(info.created)}. Its ${pending.length} messages from ${when(pending[0].date)} to ${when(last.date)} ran alongside the ones above and were merged ${reason === 'close' ? 'when it closed' : reason === 'idle' ? 'while it was idle' : reason === 'manual' ? 'on request (/optchat merge)' : reason === 'rebase' ? 'as it caught up with the others' : 'after it stopped unexpectedly'}.`, pending[0].date);
     }
     for (const e of pending) {
       const { i, kind, text, date, receipt, origin } = e;

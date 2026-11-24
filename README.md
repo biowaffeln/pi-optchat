@@ -71,6 +71,7 @@ The footer shows the active profile and this session's branch. Memory follows th
 | `/optchat activity` | Memory gauge: view size, summaries catching up, running agents. |
 | `/optchat instructions` | Edit this profile's `AGENTS.md`. |
 | `/optchat browse` | Open a readable snapshot of memory: the shape of what the model sees, summaries you can open down to the original messages, and search that shows where each message is folded. Run again to refresh. |
+| `/optchat merge` | Merge this session into the profile's shared memory now, without closing it, so a session you open next knows what this one said. Merging again later adds only what's new. Merged messages can't be taken back with `/undo`. |
 | `/optchat import` | Import history, or resume/discard a paused import. |
 | `/undo` (or `/optchat undo`) | Take back your last message and the reply to it. See [Undo](#undo). |
 
@@ -208,7 +209,7 @@ Source paths, selection keys, exactly what is left out, and duplicate rules: [do
 Every Pi session on a profile is a **branch** of the profile's memory, the **trunk**. There is no main window: open the profile in as many terminals as you like, in different projects, and each is a normal OptChat chat.
 
 - A new session starts from the trunk: everything merged so far, with the same view a single chat would have.
-- It merges what it said back into the trunk when it closes, after **Merge when idle** (30 minutes by default) with nothing new, and when its view batch-merges after another session merged (it then starts again from the trunk's end, so it sees the others).
+- It merges what it said back into the trunk when it closes, after **Merge when idle** (30 minutes by default) with nothing new, when you run `/optchat merge`, and when its view batch-merges after another session merged (it then starts again from the trunk's end, so it sees the others).
 - Sessions don't see each other live. Merges are appended in one block each, with original dates kept, so the trunk reads in the order things became shared.
 - A session that crashed is merged, marked as interrupted, the next time the profile opens.
 - The agent can list the other open sessions (`peers`), ask about one (`ask_peer`, answered by the compactor model from that session's view), and leave one a short note (`note_peer`) that it sees right after its next input, in its own box, never mixed into what the user typed.
