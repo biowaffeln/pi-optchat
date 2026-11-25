@@ -1,6 +1,6 @@
 {
   "name": "@biowaffeln/pi-optchat",
-  "version": "0.11.4",
+  "version": "0.11.5",
   "type": "module",
   "pi": {
     "extensions": [
