@@ -32,6 +32,7 @@ import { inspectorShortcut, mountNavigation } from './navigation.ts';
 import { mainTitle, TabTitle } from './title.ts';
 import { showModelPicker, showSettings } from './settings-page.ts';
 import { showMenu } from './menu.ts';
+import { ALWAYS, canonical, folderEntry, folderItem, forgetFolder, setFolder, shortFolder } from './folders.ts';
 import { planUndo, writeUndo } from './undo.ts';
 
 const binding = 'optchat.profile';
@@ -250,6 +251,29 @@ export default function optchat(pi: ExtensionAPI) {
     if (!name) return undefined;
     createProfile(name); return name;
   };
+  /** The profile a new, unbound session opens without a flag: OPTCHAT_PROFILE, then the folder map (~/.optchat/folders.json),
+   * then the only profile there is, then the picker. Only the TUI goes past the map: headless sessions never guess or ask.
+   * After the picker, the TUI asks whether to always use that profile in this folder, unless the folder says not to. */
+  const startingProfile = async (ctx: ExtensionContext): Promise<string | undefined> => {
+    const env = process.env.OPTCHAT_PROFILE?.trim();
+    if (env) return env;
+    const entry = folderEntry(ctx.cwd), profiles = listProfiles();
+    if (entry && entry.choice !== false) {
+      if (profiles.includes(entry.choice)) return entry.choice;
+      ctx.ui.notify(`OptChat: ${shortFolder(entry.folder)} is set to open profile ${entry.choice}, which no longer exists.`, 'warning');
+    }
+    if (ctx.mode !== 'tui') return undefined;
+    if (!entry && profiles.length === 1) return profiles[0];
+    const name = await chooseProfile(ctx);
+    if (!name || entry?.choice === false) return name;
+    const here = canonical(ctx.cwd);
+    const answer = await ctx.ui.select(`Always use ${name} in ${shortFolder(here)}?`, [ALWAYS.yes, ALWAYS.no, ALWAYS.never]);
+    try {
+      if (answer === ALWAYS.yes) setFolder(here, name);
+      else if (answer === ALWAYS.never) setFolder(here, false);
+    } catch (error) { ctx.ui.notify(`OptChat could not save this folder's profile: ${errorText(error)}`, 'warning'); }
+    return name;
+  };
   const mountNav = (ctx: ExtensionContext) => {
     unmountNavigation?.(); unmountNavigation = undefined;
     const a = active;
@@ -386,7 +410,7 @@ export default function optchat(pi: ExtensionAPI) {
     const flag = pi.getFlag('optchat-profile');
     try {
       if (boundName && typeof flag === 'string' && flag !== boundName) throw new Error(`Session belongs to ${boundName}; cannot resume it as ${flag}.`);
-      const name = boundName ?? (typeof flag === 'string' ? flag : await chooseProfile(ctx));
+      const name = boundName ?? (typeof flag === 'string' ? flag : await startingProfile(ctx));
       if (!name) { status(ctx); return; }
       // A profile another Pi holds fails here (the older OptChat's lock) like any other profile that cannot open.
       await openProfile(name, ctx);
@@ -690,7 +714,7 @@ export default function optchat(pi: ExtensionAPI) {
     if (!action) {
       const a = active;
       action = await showMenu(ctx, brand, a && { profile: a.name, messages: a.memory.root.length, pending: a.memory.pending,
-        compactor: a.config.compactor, agents: a.config.subagent, error: a.memory.lastError }) ?? '';
+        compactor: a.config.compactor, agents: a.config.subagent, error: a.memory.lastError }, folderItem(ctx.cwd)) ?? '';
     }
     if (action === 'import') {
       const a = required();
@@ -758,6 +782,12 @@ export default function optchat(pi: ExtensionAPI) {
       await ctx.newSession({ setup: async manager => { manager.appendCustomEntry(binding, { name: selected }); } });
       return;
     }
+    if (action === 'forget folder') {
+      const entry = forgetFolder(ctx.cwd);
+      ctx.ui.notify(entry ? `OptChat forgot ${shortFolder(entry.folder)} (${entry.choice === false ? 'don\'t ask again' : `always ${entry.choice}`}). New sessions here show the picker again.`
+        : 'No folder entry applies here. Folder profiles are set when a new session asks "Always use … in this folder?".', 'info');
+      return;
+    }
     if (action === 'settings') {
       const a = required();
       if (ctx.mode !== 'tui') throw new Error('/optchat settings requires interactive Pi. Edit config.json in the profile directory instead.');
@@ -790,7 +820,7 @@ export default function optchat(pi: ExtensionAPI) {
       if (ctx.hasUI) execFile(isWindows ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open', [file], error => { if (error && (!isWindows || error.code === 'ENOENT')) ctx.ui.notify(`Open ${file}`, 'info'); });
       ctx.ui.notify(file, 'info'); return;
     }
-    if (action) throw new Error('Use /optchat [profile|settings|model|agents|usage|activity|instructions|browse|import|undo].');
+    if (action) throw new Error('Use /optchat [profile|settings|model|agents|usage|activity|instructions|browse|import|undo|forget folder].');
   };
   /** Takes back the user's last message and the reply to it (src/undo.ts), and puts the message back in the editor. */
   const undo = async (ctx: ExtensionCommandContext) => {
@@ -858,7 +888,7 @@ export default function optchat(pi: ExtensionAPI) {
     handler: async (_args, ctx) => { try { await undo(ctx); } catch (error) { ctx.ui.notify(errorText(error), 'error'); } },
   });
   pi.registerCommand('optchat', { description: 'OptChat profiles, settings, models, agents, instructions, memory browser, and imports',
-    getArgumentCompletions: prefix => ['profile', 'settings', 'model', 'agents', 'agents model', 'usage', 'activity', 'instructions', 'browse', 'merge', 'import', 'undo'].filter(s => s.startsWith(prefix)).map(value => ({ value, label: value })),
+    getArgumentCompletions: prefix => ['profile', 'settings', 'model', 'agents', 'agents model', 'usage', 'activity', 'instructions', 'browse', 'merge', 'import', 'undo', 'forget folder'].filter(s => s.startsWith(prefix)).map(value => ({ value, label: value })),
     handler: async (args, ctx) => { try { await command(args, ctx); } catch (error) { ctx.ui.notify(errorText(error), 'error'); } },
   });
 }
