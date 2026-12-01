@@ -2,6 +2,15 @@
 
 Pi shows the entries newer than the version you last saw on its next launch after an update.
 
+## [0.11.6] - 2026-11-30
+
+- Profiles per folder: after you pick a profile in a new session, OptChat asks whether to always use it in that folder
+  (Yes / No / Don't ask again). Answers are saved in `~/.optchat/folders.json` and apply to subfolders; the deepest
+  entry wins. `/optchat forget folder` removes the entry for the current folder.
+- `OPTCHAT_PROFILE=<name>` picks the profile for new sessions, after a resumed session's binding and `--optchat-profile`.
+- With only one profile, new sessions open it without showing the picker.
+- Headless and RPC sessions also use `OPTCHAT_PROFILE` and the folder map; they still never ask.
+
 ## [0.11.5] - 2026-11-25
 
 - `/optchat merge` merges the current session into the profile's shared memory right away, so another session opened

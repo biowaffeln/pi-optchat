@@ -6,8 +6,10 @@ import { frame, showModel } from './settings-page.ts';
 
 /** What `/optchat` offers, in menu order; each is also `/optchat <action>`. */
 export const ACTIONS = ['profile', 'settings', 'model', 'agents', 'usage', 'activity', 'instructions', 'browse', 'merge', 'import'] as const;
-export type MenuAction = typeof ACTIONS[number];
-const DESCRIPTIONS: Record<MenuAction, string> = {
+/** Shown last, and only when an entry in ~/.optchat/folders.json applies to the session's folder. */
+export const FORGET = 'forget folder' as const;
+export type MenuAction = typeof ACTIONS[number] | typeof FORGET;
+const DESCRIPTIONS: Record<typeof ACTIONS[number], string> = {
   profile: 'Switch or create a profile',
   settings: 'Models, subagent limits, memory options',
   model: 'Compactor model and effort',
@@ -31,12 +33,14 @@ export const statusRows = (s: MenuStatus) => [
 const failing = (error: string) => `Summaries failing: ${oneLine(error)}`;
 
 /** Framed like the settings page: title, the profile's status as aligned rows, then the actions with what each opens. */
-export function optchatMenu(theme: Theme, title: string, status: MenuStatus | undefined, close: (action?: MenuAction) => void, redraw = () => {}) {
-  const list = new SelectList(ACTIONS.map(value => ({ value, label: value, description: DESCRIPTIONS[value] })), ACTIONS.length, {
+export function optchatMenu(theme: Theme, title: string, status: MenuStatus | undefined, close: (action?: MenuAction) => void, redraw = () => {}, forget?: string) {
+  const items: { value: MenuAction; label: string; description: string }[] = ACTIONS.map(value => ({ value, label: value, description: DESCRIPTIONS[value] }));
+  if (forget) items.push({ value: FORGET, label: FORGET, description: forget });
+  const list = new SelectList(items, items.length, {
     selectedPrefix: t => theme.fg('accent', t), selectedText: t => theme.fg('accent', t),
     description: t => theme.fg('muted', t), scrollInfo: t => theme.fg('muted', t), noMatch: t => theme.fg('muted', t) },
-    { minPrimaryColumnWidth: 1, maxPrimaryColumnWidth: Math.max(...ACTIONS.map(a => a.length)) + 4 });
-  list.onSelect = item => close(ACTIONS.find(a => a === item.value));
+    { minPrimaryColumnWidth: 1, maxPrimaryColumnWidth: Math.max(...items.map(a => a.label.length)) + 4 });
+  list.onSelect = item => close(items.find(a => a.value === item.value)?.value);
   list.onCancel = () => close();
   const rows = status ? statusRows(status) : [];
   const labels = Math.max(0, ...rows.map(([label]) => label.length));
@@ -47,16 +51,17 @@ export function optchatMenu(theme: Theme, title: string, status: MenuStatus | un
     new Text(theme.fg('dim', '↑↓ select · Enter open · Esc close'), 1, 0)]);
   return Object.assign(page, { handleInput: (data: string) => {
     // j and k move too, as in Pi's own select dialog that this menu replaces.
-    const step = data === 'j' ? 1 : data === 'k' ? -1 : 0, at = ACTIONS.findIndex(a => a === list.getSelectedItem()?.value);
-    if (step) list.setSelectedIndex(Math.max(0, Math.min(ACTIONS.length - 1, at + step)));
+    const step = data === 'j' ? 1 : data === 'k' ? -1 : 0, at = items.findIndex(a => a.value === list.getSelectedItem()?.value);
+    if (step) list.setSelectedIndex(Math.max(0, Math.min(items.length - 1, at + step)));
     else list.handleInput(data);
     redraw();
   } });
 }
 
 /** The menu in interactive Pi; elsewhere (RPC hosts) Pi's plain select with the same facts and actions. */
-export function showMenu(ctx: ExtensionContext, title: string, status: MenuStatus | undefined): Promise<MenuAction | undefined> {
-  if (ctx.mode === 'tui') return ctx.ui.custom<MenuAction | undefined>((tui, theme, _keys, done) => optchatMenu(theme, title, status, done, () => tui.requestRender()));
+export function showMenu(ctx: ExtensionContext, title: string, status: MenuStatus | undefined, forget?: string): Promise<MenuAction | undefined> {
+  if (ctx.mode === 'tui') return ctx.ui.custom<MenuAction | undefined>((tui, theme, _keys, done) => optchatMenu(theme, title, status, done, () => tui.requestRender(), forget));
   const facts = status ? [status.profile, ...statusRows(status).map(([label, value]) => `${label}: ${value}`), ...status.error ? [failing(status.error)] : []] : ['No active profile'];
-  return ctx.ui.select([title, ...facts].join('\n'), [...ACTIONS]).then(choice => ACTIONS.find(a => a === choice));
+  const actions: MenuAction[] = [...ACTIONS, ...forget ? [FORGET] : []];
+  return ctx.ui.select([title, ...facts].join('\n'), actions).then(choice => actions.find(a => a === choice));
 }

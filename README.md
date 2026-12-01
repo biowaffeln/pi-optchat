@@ -40,11 +40,33 @@ To uninstall, run `pi remove npm:@biowaffeln/pi-optchat`. Profile data is kept.
 2. Choose **+ Create profile** and name it, for example `work`.
 3. Chat normally.
 
-The footer shows the active profile and this session's branch. Memory follows the profile across directories and Pi sessions; several sessions can be open on one profile at once (see [Several sessions on one profile](#several-sessions-on-one-profile)). New sessions show the profile picker with the last-used profile first; resumed sessions restore their profile.
+The footer shows the active profile and this session's branch. Memory follows the profile across directories and Pi sessions; several sessions can be open on one profile at once (see [Several sessions on one profile](#several-sessions-on-one-profile)). New sessions show the profile picker with the last-used profile first (or open your only profile directly); resumed sessions restore their profile.
+
+### Profiles per folder
+
+After you pick a profile in a new session, OptChat asks **Always use work in ~/code/acme?**
+
+- **Yes**: new sessions in that folder and its subfolders open `work` without asking.
+- **No**: nothing is saved; the next session there asks again.
+- **Don't ask again**: that folder and its subfolders show just the picker, with no follow-up question.
+
+The answers live in `~/.optchat/folders.json`, one entry per folder (real paths, so symlinks resolve). A profile name opens that profile; `false` means "don't ask again". The deepest folder containing the session's directory wins, so a subfolder's entry overrides its parent's:
+
+```json
+{
+  "/Users/me/code": "work",
+  "/Users/me/code/side-project": "personal",
+  "/Users/me/tmp": false
+}
+```
+
+Edit the file by hand, or run `/optchat forget folder` (also in the `/optchat` menu when an entry applies) to remove the entry for the current folder. If a folder's profile no longer exists, OptChat says so and shows the picker again.
+
+A new session picks its profile in this order: the profile a resumed session is bound to, `--optchat-profile <name>`, the `OPTCHAT_PROFILE` environment variable, the folder's entry in `folders.json`, your only profile if there is just one, then the picker. Subagents always use their parent's profile.
 
 ### Headless and RPC
 
-- `pi -p`, `--mode rpc` and other extensions' runners need `--optchat-profile work`. Without it (and without a saved profile in a resumed session) the run is plain Pi with no OptChat memory.
+- `pi -p`, `--mode rpc` and other extensions' runners need `--optchat-profile work`, `OPTCHAT_PROFILE=work`, or a folder entry in `~/.optchat/folders.json`. Without one of them (and without a saved profile in a resumed session) the run is plain Pi with no OptChat memory. Headless runs never show the picker or the folder question.
 - In hosts that create sessions themselves (Pi Web), send `/optchat profile work` as the first message of a new session.
 
 ## How it works
@@ -73,6 +95,7 @@ The footer shows the active profile and this session's branch. Memory follows th
 | `/optchat browse` | Open a readable snapshot of memory: the shape of what the model sees, summaries you can open down to the original messages, and search that shows where each message is folded. Run again to refresh. |
 | `/optchat merge` | Merge this session into the profile's shared memory now, without closing it, so a session you open next knows what this one said. Merging again later adds only what's new. Merged messages can't be taken back with `/undo`. |
 | `/optchat import` | Import history, or resume/discard a paused import. |
+| `/optchat forget folder` | Remove the [folder entry](#profiles-per-folder) that applies to the current directory, so new sessions here show the picker again. |
 | `/undo` (or `/optchat undo`) | Take back your last message and the reply to it. See [Undo](#undo). |
 
 ### Undo
@@ -232,6 +255,8 @@ Profile data lives in `~/.optchat/profiles/<name>/` (override the root with `OPT
 | `runs/` | Subagent sessions from before branches |
 | `usage.jsonl` | Usage ledger |
 | `memory.html` | Snapshot from `/optchat browse` |
+
+`~/.optchat/folders.json` maps folders to profiles (see [Profiles per folder](#profiles-per-folder)).
 
 Subagent worktrees live in `~/.optchat/worktrees/<id>/` while their run is open (see [docs/subagents.md](docs/subagents.md#worktrees)).
 
