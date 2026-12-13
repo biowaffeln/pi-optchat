@@ -1,6 +1,6 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createAssistantMessageEventStream, type AssistantMessage } from '@earendil-works/pi-ai';
@@ -29,7 +29,9 @@ for (const name of ['work', 'personal']) {
 rememberProfile('personal');
 
 /** A headless Pi (print or RPC) whose model answers "OK to: <prompt>" and records what each call was sent. */
-async function headless(mode: 'print' | 'rpc', options: { flag?: string; bound?: string; later?: ExtensionFactory } = {}) {
+type Content = AssistantMessage['content'];
+async function headless(mode: 'print' | 'rpc' | 'tui', options: { flag?: string; bound?: string; later?: ExtensionFactory; ui?: Partial<ExtensionUIContext>;
+  reply?: (call: number, prompt: string) => Content | Promise<Content> } = {}) {
   const dir = mkdtempSync(join(root, 's-'));
   const sent: string[] = [], errors: string[] = [];
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models.json'), refreshOnCreate: false });
@@ -39,11 +41,14 @@ async function headless(mode: 'print' | 'rpc', options: { flag?: string; bound?:
     streamSimple(model, context) {
       sent.push(JSON.stringify(context.messages));
       const last = context.messages.at(-1);
-      const prompt = textContent(last && 'content' in last ? last.content : '');
-      const message: AssistantMessage = { role: 'assistant', content: [{ type: 'text', text: `OK to: ${prompt}` }],
-        api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(), stopReason: 'stop', usage: emptyUsage() };
+      const prompt = textContent(last && 'content' in last ? last.content : ''), call = sent.length;
       const stream = createAssistantMessageEventStream();
-      queueMicrotask(() => { stream.push({ type: 'start', partial: message }); stream.push({ type: 'done', reason: 'stop', message }); stream.end(); });
+      void (async () => {
+        const content = options.reply ? await options.reply(call, prompt) : [{ type: 'text' as const, text: `OK to: ${prompt}` }];
+        const message: AssistantMessage = { role: 'assistant', content, api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
+          stopReason: content.some(c => c.type === 'toolCall') ? 'toolUse' : 'stop', usage: emptyUsage() };
+        stream.push({ type: 'start', partial: message }); stream.push({ type: 'done', reason: message.stopReason as 'stop', message }); stream.end();
+      })();
       return stream;
     },
   });
@@ -58,7 +63,7 @@ async function headless(mode: 'print' | 'rpc', options: { flag?: string; bound?:
   // RPC hosts have a real UI, but a dialog there can hang the host (pi-acp), so any select fails the test.
   const notes: string[] = [];
   const uiContext: ExtensionUIContext = { ...session.extensionRunner.getUIContext(), notify: message => { notes.push(message); },
-    select: async () => { throw new Error('a headless session must not ask for a profile'); } };
+    select: async () => { throw new Error('a headless session must not ask for a profile'); }, ...options.ui };
   await session.bindExtensions({ uiContext, mode, onError: error => { errors.push(error.error); } });
   const ask = async (text: string) => {
     await session.prompt(text);
@@ -171,33 +176,124 @@ test('OptChat wires the ledger in: the status message carries it, /optchat ledge
   } finally { await pi.close(); }
 });
 
-test('/optchat answer records the answer as the user\'s and sends it to the agent as a turn; without a picker it lists the commands', async () => {
-  createProfile('answers');
-  saveConfig(profilePath('answers'), { ...loadConfig(profilePath('answers')), compactor: { provider: 'fixture', model: 'fixture', thinking: 'off' }, subagent: { provider: 'fixture', model: 'fixture', thinking: 'off' } });
-  const ledger = new Ledger(profilePath('answers'));
+const answerProfile = async (name: string, options?: string[]) => {
+  createProfile(name);
+  saveConfig(profilePath(name), { ...loadConfig(profilePath(name)), compactor: { provider: 'fixture', model: 'fixture', thinking: 'off' }, subagent: { provider: 'fixture', model: 'fixture', thinking: 'off' } });
+  const ledger = new Ledger(profilePath(name));
   await ledger.apply({ type: 'create', title: 'Answer thread' });
-  await ledger.apply({ type: 'ask', thread: 't1', text: 'Delete the old copy?', recommendation: 'Delete it', options: ['Delete it', 'Keep it'] });
+  await ledger.apply({ type: 'ask', thread: 't1', text: 'Delete the old copy?', recommendation: options ? undefined : 'Delete it', options: options ?? ['Delete it', 'Keep it'] });
+  return ledger;
+};
+const question = (name: string) => new Ledger(profilePath(name)).state().threads[0].questions[0];
+const ANSWER_HEAD = '[ledger answer] My answer to q1 on thread t1 \\"Answer thread\\":\\n> Delete the old copy?\\n';
+
+test('/optchat answer in print mode: the turn runs before the command returns, the answer is the user\'s, and the notice says so', async () => {
+  await answerProfile('answers');
   const pi = await headless('print', { flag: 'answers' });
   try {
     await pi.ask('/optchat answer');
-    assert.match(pi.notes.at(-1) ?? '', /^Open questions \(1\):\nq1 · t1 Answer thread · waiting [^\n]+\n {2}Delete the old copy\? \[1 Delete it \/ 2 Keep it\] \(rec: Delete it\)\n {2}\/optchat answer t1 <answer>$/);
+    assert.match(pi.notes.at(-1) ?? '', /^Open questions \(1\):\nq1 · t1 Answer thread · waiting [^\n]+\n {2}Delete the old copy\? \[1 Delete it \/ 2 Keep it\] \(rec: Delete it\)\n {2}\/optchat answer q1 <answer>$/);
     await pi.ask('/optchat answer t9 yes');
     assert.match(pi.notes.at(-1) ?? '', /No ledger thread t9/);
     assert.equal(pi.sent.length, 0, 'listing and errors start no turn');
     await pi.ask('/optchat answer t1 2');
-    const deadline = Date.now() + 10000;
-    const main = () => pi.sent.filter(m => m.includes('You are OptChat'));
-    while (!main().length && Date.now() < deadline) await new Promise(r => setTimeout(r, 10));
-    assert.equal(main().length, 1, 'the answer starts a turn');
-    const turn = main()[0];
-    assert.ok(turn.includes(JSON.stringify('[ledger answer] My answer to q1 on thread t1 "Answer thread":\n> Delete the old copy?\nKeep it\n(Recorded').slice(1, -1)), 'the agent gets the message');
-    const q = new Ledger(profilePath('answers')).state().threads[0].questions[0];
-    assert.deepEqual([q.answer, q.answeredBy], ['Keep it', 'user']);
-    // A prompt sent while Pi settles the turn waits for that, so this waits for the note.
+    // Print mode disposes Pi when the command returns, so the turn has run by then.
+    const main = pi.sent.filter(m => m.includes('You are OptChat'));
+    assert.equal(main.length, 1, 'the answer ran a turn before the command returned');
+    assert.ok(main[0].includes(`${ANSWER_HEAD}Keep it\\n(Recorded`), 'the agent gets the message');
+    assert.deepEqual([question('answers').answer, question('answers').answeredBy], ['Keep it', 'user']);
+    assert.match(pi.notes.join('\n'), /Recorded your answer to q1 on t1; the agent has it\./);
     const notes = pi.notes.length;
     await pi.ask('/optchat answer t1 1');
+    const deadline = Date.now() + 10000;
     while (pi.notes.length === notes && Date.now() < deadline) await new Promise(r => setTimeout(r, 10));
     assert.match(pi.notes.at(-1) ?? '', /t1 has no open question\. q1 was already answered by you: Keep it/);
     assert.deepEqual(pi.errors, []);
+  } finally { await pi.close(); }
+});
+
+test('/optchat answer that never reaches the agent records nothing and says so; a paused import refuses it up front', async () => {
+  await answerProfile('answers-lost');
+  // Another extension swallows the message, as Pi does when a prompt fails before the turn starts.
+  const later: ExtensionFactory = pi => { pi.on('input', event => event.text.startsWith('[ledger answer]') ? { action: 'handled' } : { action: 'continue' }); };
+  const pi = await headless('print', { flag: 'answers-lost', later });
+  try {
+    await pi.ask('/optchat answer t1 keep it');
+    assert.equal(question('answers-lost').answered, undefined, 'no resolve without delivery');
+    assert.match(pi.notes.at(-1) ?? '', /did not reach the agent.*q1 is still open/);
+    assert.doesNotMatch(pi.notes.join('\n'), /the agent has it/);
+  } finally { await pi.close(); }
+  const dir = profilePath('answers-lost');
+  mkdirSync(join(dir, 'imports'), { recursive: true });
+  const id = '00000000-0000-4000-8000-000000000000';
+  writeFileSync(join(dir, 'imports', 'pending.json'), JSON.stringify({ id, mode: 'append', previous: '.', target: `memories/${id}`, created: '2026-12-09', added: 1, skipped: 0, total: 1, inputBytes: 1 }));
+  const paused = await headless('print', { flag: 'answers-lost' });
+  try {
+    await paused.ask('/optchat answer t1 keep it');
+    assert.match(paused.notes.at(-1) ?? '', /import in progress/);
+    assert.equal(question('answers-lost').answered, undefined);
+    assert.equal(paused.sent.length, 0);
+  } finally { await paused.close(); rmSync(join(dir, 'imports'), { recursive: true }); }
+});
+
+test('/optchat answer mid-turn is steered into the running turn (not held for after it), and recorded when it arrives', async () => {
+  await answerProfile('answers-busy');
+  let release!: () => void;
+  const gate = new Promise<void>(r => { release = r; });
+  const reply = async (call: number): Promise<Content> => {
+    if (call === 1) { await gate; return [{ type: 'toolCall', id: 'c1', name: 'peers', arguments: {} }]; }
+    return [{ type: 'text', text: `reply ${call}` }];
+  };
+  const pi = await headless('rpc', { flag: 'answers-busy', reply });
+  try {
+    const going = pi.ask('go');
+    const deadline = Date.now() + 10000;
+    while (pi.sent.length < 1 && Date.now() < deadline) await new Promise(r => setTimeout(r, 10));
+    await pi.ask('/optchat answer t1 1');
+    assert.equal(question('answers-busy').answered, undefined, 'not recorded before it reaches the agent');
+    assert.doesNotMatch(pi.notes.join('\n'), /the agent has it/);
+    release(); await going;
+    assert.ok(pi.sent[1]?.includes(`${ANSWER_HEAD}Delete it`), 'the call right after the tool call has it (steer, not follow-up)');
+    assert.equal(question('answers-busy').answeredBy, 'user');
+    assert.match(pi.notes.at(-1) ?? '', /Recorded your answer to q1 on t1; the agent has it/);
+  } finally { await pi.close(); }
+});
+
+test('/optchat answer in the TUI: the picked option is recorded as itself, and an empty answer sends nothing', async () => {
+  await answerProfile('answers-tui', ['3', '5', '10']);
+  const picks: string[][] = [];
+  let input: string | undefined = '', choose = 0;
+  const ui: Partial<ExtensionUIContext> = {
+    select: async (_title, options) => { picks.push(options); return options[choose]; },
+    input: async () => input,
+  };
+  const pi = await headless('tui', { flag: 'answers-tui', ui });
+  try {
+    await pi.ask('/optchat answer');
+    assert.deepEqual(picks[0], ['1. 3', '2. 5', '3. 10', 'Another answer…']);
+    assert.equal(question('answers-tui').answer, '3', 'option "3", not option 3 ("10")');
+    await new Ledger(profilePath('answers-tui')).apply({ type: 'ask', thread: 't1', text: 'Free text?' });
+    const sent = pi.sent.length;
+    const notes = pi.notes.length;
+    await pi.ask('/optchat answer');
+    await new Promise(r => setTimeout(r, 300));
+    assert.equal(pi.sent.length, sent, 'an empty answer sends nothing');
+    assert.equal(pi.notes.length, notes, 'and says nothing');
+    assert.equal(new Ledger(profilePath('answers-tui')).state().threads[0].questions[1].answered, undefined);
+    input = 'some text';
+    await pi.ask('/optchat answer');
+    const second = () => new Ledger(profilePath('answers-tui')).state().threads[0].questions[1];
+    const deadline = Date.now() + 10000;
+    while (!second().answered && Date.now() < deadline) await new Promise(r => setTimeout(r, 20));
+    assert.equal(second().answer, 'some text');
+    // Options that differ only in case: the one picked is the one recorded, not the first that matches its text.
+    await new Ledger(profilePath('answers-tui')).apply({ type: 'ask', thread: 't1', text: 'Which?', options: ['A', 'a'] });
+    const pick = picks.length;
+    choose = 1;
+    await pi.ask('/optchat answer');
+    const third = () => new Ledger(profilePath('answers-tui')).state().threads[0].questions[2];
+    while (!third().answered && Date.now() < deadline) await new Promise(r => setTimeout(r, 20));
+    assert.deepEqual(picks.slice(pick), [['1. A', '2. a', 'Another answer…']]);
+    assert.equal(third().answer, 'a');
   } finally { await pi.close(); }
 });

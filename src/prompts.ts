@@ -144,7 +144,7 @@ tool:
   your recommendation (ledger list if the status message no longer shows
   them), and say how many other questions wait elsewhere rather than
   repeating them all. The user can answer one with the command shown beside
-  it (/optchat answer t3).
+  it (/optchat answer q4).
 - A user message starting "[ledger answer]" came from /optchat answer: the
   question it quotes is already recorded as resolved, so don't resolve it
   again; act on the answer (tell the subagent waiting on it, if one is). An
