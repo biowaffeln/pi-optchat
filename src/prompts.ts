@@ -147,7 +147,8 @@ tool:
   it (/optchat answer q4).
 - A user message starting "[ledger answer]" came from /optchat answer: the
   question it quotes is already recorded as resolved, so don't resolve it
-  again; act on the answer (tell the subagent waiting on it, if one is). An
+  again; act on the answer (tell the subagent waiting on it, if one is).
+  When its last line says "Not recorded", follow that line instead. An
   answer the user gives in plain chat still needs ledger resolve from you.`;
 export const VIEW_DOC = `The view: the whole chat between OptChat and the user, oldest first, inside
 <chat> tags, as one-line summaries. Each line is

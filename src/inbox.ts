@@ -48,13 +48,14 @@ export class Inbox {
   acknowledge(id: string) {
     this.items = this.items.filter(i => i.id !== id); this.claimed.delete(id); this.save();
   }
-  /** Logs what never reached memory and empties the journal. `seen` gets every journaled text, logged before or not. */
-  recover(memory: Memory, seen?: (text: string) => void) {
+  /** The journaled texts, in order. */
+  texts() { return this.items.map(i => i.text); }
+  /** Logs what never reached memory and empties the journal. `rewrites` maps a journaled text to the text to log instead. */
+  recover(memory: Memory, rewrites?: ReadonlyMap<string, string>) {
     let count = 0;
     const receipts = new Set(memory.root.map(e => e.receipt));
     for (const item of this.items) {
-      seen?.(item.text);
-      if (!receipts.has(item.id)) { memory.append('user', item.text, item.date, item.id); count++; }
+      if (!receipts.has(item.id)) { memory.append('user', rewrites?.get(item.text) ?? item.text, item.date, item.id); count++; }
     }
     this.items = []; this.claimed.clear(); this.queued.clear(); this.save(); return count;
   }

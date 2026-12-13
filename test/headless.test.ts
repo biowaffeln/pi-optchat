@@ -1,6 +1,6 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createAssistantMessageEventStream, type AssistantMessage } from '@earendil-works/pi-ai';
@@ -9,7 +9,7 @@ import optchat from '../src/index.ts';
 import { createProfile, lastProfile, loadConfig, profilePath, rememberProfile, saveConfig } from '../src/profiles.ts';
 import { lockPath, takeLock } from '../src/locks.ts';
 import { textContent } from '../src/transcript.ts';
-import { Ledger, LEDGER_HEAD } from '../src/ledger.ts';
+import { answerMessage, Ledger, LEDGER_HEAD } from '../src/ledger.ts';
 import { emptyUsage } from '../src/usage.ts';
 import { removeDir } from './support.ts';
 
@@ -317,7 +317,9 @@ test('/optchat answer dropped before the turn starts (a failed login) can be ret
   try {
     const runtime = (pi.session as unknown as { _modelRuntime: Record<string, unknown> })._modelRuntime;
     runtime.hasConfiguredAuth = () => false; runtime.checkAuth = async () => undefined;
+    const began = Date.now();
     await pi.ask('/optchat answer q1 keep it');
+    assert.ok(Date.now() - began < 6000, 'a turn that never starts is given up on within seconds');
     assert.equal(question('answers-retry').answered, undefined);
     assert.match(pi.notes.at(-1) ?? '', /has not reached the agent.*q1 is still open.*again/s);
     assert.doesNotMatch(pi.notes.join('\n'), /Nothing was recorded/);
@@ -339,7 +341,7 @@ test('/optchat answer with a slow start (another extension\'s before_agent_start
   } finally { await pi.close(); }
 });
 
-test('/optchat answer mid-turn: a second answer to the same question is refused while the first is on its way', async () => {
+test('/optchat answer mid-turn: a second, different answer to the same question is sent too, and the agent is told the first one stands', async () => {
   await answerProfile('answers-twice');
   const { reply, release } = gated(true);
   const pi = await headless('rpc', { flag: 'answers-twice', reply });
@@ -347,11 +349,105 @@ test('/optchat answer mid-turn: a second answer to the same question is refused 
     const going = pi.ask('go'); await until(() => pi.sent.length >= 1);
     await pi.ask('/optchat answer q1 1');
     await pi.ask('/optchat answer q1 2');
-    assert.match(pi.notes.at(-1) ?? '', /already on its way/);
+    assert.doesNotMatch(pi.notes.join('\n'), /already on its way/, 'a retry is never refused');
     release(); await going; await sleep(200);
-    assert.equal((pi.sent[1].match(/\[ledger answer\] My answer to q1/g) ?? []).length, 1, 'the agent gets one answer');
+    const all = pi.sent.join('\n');
+    assert.match(all, /Delete it\\n\(Recorded in the ledger/);
+    assert.match(all, /Keep it\\n\(Not recorded: q1 had already been answered by the user: Delete it/);
+    assert.doesNotMatch(all, /Keep it\\n\(Recorded in the ledger/);
     assert.equal(question('answers-twice').answer, 'Delete it');
+    assert.match(pi.notes.join('\n'), /q1 had already been answered by you \(Delete it\)/);
   } finally { await pi.close(); }
+});
+
+test('/optchat answer kept queued through an abort (RPC) is recorded when a later turn delivers it, and the notice says it is still queued', async () => {
+  await answerProfile('answers-abort');
+  const { reply, release } = gated(false);
+  const pi = await headless('rpc', { flag: 'answers-abort', reply });
+  try {
+    const going = pi.ask('go'); await until(() => pi.sent.length >= 1);
+    await pi.ask('/optchat answer q1 1');
+    const aborting = pi.session.abort();
+    release(); await going.catch(() => {}); await aborting; await sleep(300);
+    // Pi either took it into the aborted run's messages (recorded now) or still holds it (recorded when it is delivered); the
+    // notice must not say it left the queue in either case.
+    if (pi.session.getSteeringMessages().length) assert.match(pi.notes.at(-1) ?? '', /still queued/);
+    assert.doesNotMatch(pi.notes.join('\n'), /left the queue/);
+    await pi.ask('next');
+    assert.ok(await until(() => question('answers-abort').answer === 'Delete it'), 'recorded');
+    const last = pi.sent.filter(m => m.includes('You are OptChat') && !m.includes('Compaction:')).at(-1)!;
+    assert.ok(last.includes('Delete it\\n(Recorded in the ledger') || last.includes('Delete it (Recorded in the ledger'), 'the agent has it, as recorded');
+  } finally { await pi.close(); }
+});
+
+test('/optchat answer that times out and arrives after the turn settles is still recorded', async () => {
+  await answerProfile('answers-late');
+  // An input handler that takes its time keeps the turn from starting past the 2s bound.
+  const later: ExtensionFactory = pi => { pi.on('input', async () => { await sleep(2600); return { action: 'continue' }; }); };
+  const pi = await headless('rpc', { flag: 'answers-late', later });
+  try {
+    await pi.ask('/optchat answer q1 2');
+    assert.match(pi.notes.join('\n'), /has not reached the agent/);
+    assert.ok(await until(() => question('answers-late').answer === 'Keep it'), 'the late arrival is recorded');
+    assert.ok(await until(() => /Recorded your answer to q1/.test(pi.notes.at(-1) ?? '')));
+  } finally { await pi.close(); }
+});
+
+test('/optchat answer dropped twice, then sent again: the last one is recorded, never marked superseded', async () => {
+  await answerProfile('answers-aba');
+  const pi = await headless('rpc', { flag: 'answers-aba' });
+  try {
+    const runtime = (pi.session as unknown as { _modelRuntime: Record<string, unknown> })._modelRuntime;
+    runtime.hasConfiguredAuth = () => false; runtime.checkAuth = async () => undefined;
+    await pi.ask('/optchat answer q1 1');
+    await pi.ask('/optchat answer q1 2');
+    delete runtime.hasConfiguredAuth; delete runtime.checkAuth;
+    const began = Date.now();
+    await pi.ask('/optchat answer q1 1');
+    assert.ok(await until(() => question('answers-aba').answer === 'Delete it'));
+    assert.ok(Date.now() - began < 10_000);
+    assert.doesNotMatch(pi.sent.join('\n'), /Superseded|Not recorded/);
+  } finally { await pi.close(); }
+});
+
+test('/optchat answer taken back without an abort (dequeue) can be sent again at once, and is not recorded if Pi quits first', async () => {
+  await answerProfile('answers-dequeue');
+  const { reply, release } = gated(true);
+  const pi = await headless('rpc', { flag: 'answers-dequeue', reply });
+  try {
+    const going = pi.ask('go'); await until(() => pi.sent.length >= 1);
+    await pi.ask('/optchat answer q1 1');
+    pi.session.clearQueue();
+    await pi.ask('/optchat answer q1 2');
+    assert.doesNotMatch(pi.notes.join('\n'), /already on its way/);
+    release(); await going; await sleep(200);
+    assert.equal(question('answers-dequeue').answer, 'Keep it');
+  } finally { await pi.close(); }
+  await answerProfile('answers-dequeue-quit');
+  const gate = gated(false);
+  const quitting = await headless('rpc', { flag: 'answers-dequeue-quit', reply: gate.reply });
+  const going = quitting.ask('go'); await until(() => quitting.sent.length >= 1);
+  await quitting.ask('/optchat answer q1 1');
+  quitting.session.clearQueue();
+  const closing = quitting.close(); await sleep(500); gate.release();
+  await Promise.race([going.catch(() => {}), sleep(3000)]); await Promise.race([closing, sleep(3000)]);
+  assert.equal(question('answers-dequeue-quit').answered, undefined, 'the answer the user took back is not recorded');
+});
+
+test('/optchat answer whose ledger write fails on arrival: the agent is told it was not recorded', async () => {
+  await answerProfile('answers-readonly');
+  const { reply, release } = gated(true);
+  const pi = await headless('rpc', { flag: 'answers-readonly', reply });
+  const log = join(profilePath('answers-readonly'), 'ledger', 'events.jsonl');
+  try {
+    const going = pi.ask('go'); await until(() => pi.sent.length >= 1);
+    await pi.ask('/optchat answer q1 1');
+    chmodSync(log, 0o444);
+    release(); await going; await sleep(200);
+    assert.doesNotMatch(pi.sent[1], /Delete it\\n\(Recorded in the ledger/);
+    assert.match(pi.sent[1], /Not recorded: the ledger could not record it/);
+    assert.match(pi.notes.join('\n'), /could not record/);
+  } finally { chmodSync(log, 0o644); await pi.close(); }
 });
 
 test('/optchat answer taken out of the queue (Esc) is reported lost when the turn ends, and can be sent again', async () => {
@@ -363,7 +459,7 @@ test('/optchat answer taken out of the queue (Esc) is reported lost when the tur
     await pi.ask('/optchat answer q1 1');
     pi.session.clearQueue();
     release(); await going;
-    assert.ok(await until(() => /never reached the agent.*q1 is still open/s.test(pi.notes.at(-1) ?? '')), `told: ${pi.notes.at(-1)}`);
+    assert.ok(await until(() => /never reached the agent: it left the queue.*q1 is still open/s.test(pi.notes.at(-1) ?? '')), `told: ${pi.notes.at(-1)}`);
     await pi.ask('/optchat answer q1 1');
     assert.ok(await until(() => question('answers-esc').answer === 'Delete it'));
   } finally { await pi.close(); }
@@ -384,6 +480,13 @@ test('/optchat answer that another writer beats: the ledger keeps the first answ
     assert.match(pi.notes.join('\n'), /q1 had already been answered by the agent \(Keep it\)/);
     assert.doesNotMatch(pi.notes.join('\n'), /Recorded your answer/);
   } finally { await pi.close(); }
+  // The rewritten message replaced its journal entry, so memory holds it once, not again as a recovered input.
+  const next = await headless('print', { flag: 'answers-beaten' });
+  try {
+    await next.ask('what is open?');
+    const view = next.sent.filter(m => m.includes('You are OptChat') && !m.includes('Compaction:')).at(-1)!;
+    assert.equal((view.match(/\[ledger answer\] My answer to q1/g) ?? []).length, 1, 'once in memory');
+  } finally { await next.close(); }
 });
 
 test('/optchat answer still queued when Pi quits: the journal brings it back and the question is resolved with it', async () => {
@@ -431,4 +534,47 @@ test('/optchat answer warns when the thread\'s agents run in another live sessio
       assert.equal(pi.notes.some(n => /another session/.test(n)), warn, label);
     } finally { await pi.close(); }
   }
+});
+
+test('/optchat answer still queued at quit that someone else beat: recovery warns, and memory says it was not recorded', async () => {
+  await answerProfile('answers-quit-beaten');
+  const { reply, release } = gated(false);
+  const pi = await headless('rpc', { flag: 'answers-quit-beaten', reply });
+  const going = pi.ask('go'); await until(() => pi.sent.length >= 1);
+  await pi.ask('/optchat answer q1 2');
+  await new Ledger(profilePath('answers-quit-beaten')).apply({ type: 'resolve', question: 'q1', answer: 'Delete it' }, 'agent');
+  const closing = pi.close(); await sleep(500); release();
+  await Promise.race([going.catch(() => {}), sleep(3000)]); await Promise.race([closing, sleep(3000)]);
+  assert.equal(question('answers-quit-beaten').answer, 'Delete it');
+  const next = await headless('print', { flag: 'answers-quit-beaten' });
+  try {
+    await next.ask('what is open?');
+    const view = next.sent.filter(m => m.includes('You are OptChat') && !m.includes('Compaction:')).at(-1)!;
+    assert.match(view, /Keep it \(Not recorded: q1 had already been answered by the agent: Delete it/);
+    assert.doesNotMatch(view, /Keep it \(Recorded in the ledger/);
+  } finally { await next.close(); }
+});
+
+test('an answer message that comes back as typed input (Esc, then Enter resends it) is decided from the ledger alone', async () => {
+  const ledger = await answerProfile('answers-resent');
+  const t1 = ledger.state().threads[0], text = answerMessage(t1, t1.questions[0], 'Keep it');
+  const pi = await headless('print', { flag: 'answers-resent' });
+  try {
+    await pi.ask(text);
+    assert.deepEqual([question('answers-resent').answer, question('answers-resent').answeredBy], ['Keep it', 'user']);
+    const main = () => pi.sent.filter(m => m.includes('You are OptChat') && !m.includes('Compaction:')).at(-1)!;
+    assert.ok(main().includes('Keep it\\n(Recorded in the ledger'));
+    await pi.ask(answerMessage(t1, t1.questions[0], 'Delete it'));
+    assert.match(main(), /Delete it\\n\(Not recorded: q1 had already been answered by the user: Keep it/);
+    assert.doesNotMatch(main(), /Delete it\\n\(Recorded in the ledger/);
+    assert.equal(question('answers-resent').answer, 'Keep it');
+  } finally { await pi.close(); }
+  // The rewritten one replaced its journal entry: memory holds each message once, the beaten one only as not recorded.
+  const next = await headless('print', { flag: 'answers-resent' });
+  try {
+    await next.ask('what is open?');
+    const view = next.sent.filter(m => m.includes('You are OptChat') && !m.includes('Compaction:')).at(-1)!;
+    assert.equal((view.match(/\[ledger answer\] My answer to q1/g) ?? []).length, 2);
+    assert.doesNotMatch(view, /Delete it \(Recorded in the ledger/);
+  } finally { await next.close(); }
 });

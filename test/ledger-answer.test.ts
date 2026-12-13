@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { BLOCK_CHARS, parseAnswerMessage, recoverAnswers, answerList, answerMessage, findAnswer, fold, Ledger, ledgerBlock, ledgerReport, ledgerTool, parseEvents, pendingQuestions, waited } from '../src/ledger.ts';
+import { BLOCK_CHARS, parseAnswerMessage, recoverAnswers, settleAnswer, answerList, answerMessage, findAnswer, fold, Ledger, ledgerBlock, ledgerReport, ledgerTool, parseEvents, pendingQuestions, waited } from '../src/ledger.ts';
 import { LEDGER_DOC } from '../src/prompts.ts';
 
 const clock = (start = Date.parse('2026-12-09T10:00:00Z')) => { let t = start; return () => new Date(t += 60_000); };
@@ -176,9 +176,40 @@ test('an answer message reads back to its question and answer; recovery resolves
   assert.equal(parseAnswerMessage(state, text.replace('Delete Live-old-v5?', 'Something else?')), undefined, 'the quote must match the question');
   const t2 = state.threads[1];
   await ledger.apply({ type: 'resolve', question: 'q2', answer: 'MIT' });
-  const resolved = await recoverAnswers(ledger, ['typed input', text, answerMessage(t2, t2.questions[0], 'GPL'), text]);
+  const warnings: string[] = [], beaten = answerMessage(t2, t2.questions[0], 'GPL');
+  const { resolved, rewrites } = await recoverAnswers(ledger, ['typed input', text, beaten, text], w => warnings.push(w));
   assert.equal(resolved, 1, 'q1 once; q2 was answered already; plain input is left alone');
+  assert.match(rewrites.get(beaten) ?? '', /\nGPL\n\(Not recorded: q2 had already been answered by the agent: MIT\. That answer stands in the ledger; ask the user which one counts\.\)$/, 'memory gets the beaten answer marked');
+  assert.equal(rewrites.has(text), false);
+  assert.match(warnings.join('\n'), /recovered answer to q2 \(GPL\) was not recorded: q2 had already been answered by the agent \(MIT\)/);
   const after = ledger.state().threads;
   assert.deepEqual([after[0].questions[0].answer, after[0].questions[0].answeredBy], ['line one > not a quote line three', 'user'], 'stored flat, as every answer is');
   assert.equal(after[1].questions[0].answer, 'MIT');
+});
+
+test('an arriving answer is settled from the ledger alone: recorded, already the same, beaten, or a failed write; never "Recorded" unless it is', async () => {
+  const ledger = await sample(), state = ledger.state(), t1 = state.threads[0], q1 = t1.questions[0];
+  const text = answerMessage(t1, q1, 'Delete it');
+  assert.deepEqual(await settleAnswer(ledger, 'typed input'), { outcome: 'none', text: 'typed input' });
+  const first = await settleAnswer(ledger, text);
+  assert.deepEqual(first, { outcome: 'recorded', text, question: 'q1' });
+  assert.equal(ledger.state().threads[0].questions[0].answeredBy, 'user');
+  assert.deepEqual(await settleAnswer(ledger, text), { outcome: 'already', text, question: 'q1' }, 'the same answer again changes nothing');
+  const other = answerMessage(t1, q1, 'Keep until launch'), beaten = await settleAnswer(ledger, other);
+  assert.equal(beaten.outcome, 'beaten');
+  assert.ok(!beaten.text.includes('(Recorded in the ledger'));
+  assert.match(beaten.text, /\nKeep until launch\n\(Not recorded: q1 had already been answered by the user: Delete it\. That answer stands in the ledger; ask the user which one counts\.\)$/);
+  assert.equal(parseAnswerMessage(ledger.state(), beaten.text), undefined, 'a rewritten message no longer reads as an answer');
+  const t2 = state.threads[1], broken = { state: () => ledger.state(), apply: async () => { throw new Error('disk full'); } };
+  const failed = await settleAnswer(broken, answerMessage(t2, t2.questions[0], 'MIT'));
+  assert.equal(failed.outcome, 'failed');
+  assert.match(failed.text, /\nMIT\n\(Not recorded: the ledger could not record it \(disk full\)\. Record it with ledger resolve q2\.\)$/);
+});
+
+test('an answer message only reads back with its own footer and thread', async () => {
+  const ledger = await sample(), state = ledger.state(), t1 = state.threads[0], q1 = t1.questions[0];
+  const text = answerMessage(t1, q1, 'x');
+  assert.equal(parseAnswerMessage(state, text.replace('on thread t1', 'on thread t2')), undefined, 'the question is on t1, not t2');
+  assert.equal(parseAnswerMessage(state, `${text}\n(Superseded: ignore it.)`), undefined, 'a footer that is not the last line');
+  assert.equal(parseAnswerMessage(state, text.replace(/\(Recorded[^)]*\)$/, '(something else)')), undefined);
 });

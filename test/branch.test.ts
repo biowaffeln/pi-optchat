@@ -6,6 +6,7 @@ import { once } from 'node:events';
 import { join } from 'node:path';
 import { Memory, end, start, type Compression, type Entry } from '../src/memory.ts';
 import { FileStore } from '../src/store.ts';
+import { Ledger, answerMessage } from '../src/ledger.ts';
 import { closeInfo, liveLock, liveStatus, listBranches, mergeBranch, openBranchMemory, readInfo, recoverBranches, resetBranch, saveInfo, startBranch, trunkState } from '../src/branch.ts';
 import { holder, lockPath, takeLock, LockBusy, waitLock } from '../src/locks.ts';
 
@@ -273,4 +274,27 @@ test('an interrupted branch that said nothing new adds no note', async () => {
   await a.memory.close(); await a.release();
   assert.deepEqual(await recoverBranches(profile, silent), [a.info.id]);
   assert.equal(trunkLog(profile).length, 2);
+});
+
+test('a crashed branch\'s journaled /optchat answers: an open question is resolved as the user\'s, a beaten one is logged as not recorded', async () => {
+  const profile = home();
+  await trunkWith(profile, 3);
+  const ledger = new Ledger(profile);
+  await ledger.apply({ type: 'create', title: 'T' });
+  await ledger.apply({ type: 'ask', thread: 't1', text: 'Open?' });
+  await ledger.apply({ type: 'ask', thread: 't1', text: 'Beaten?' });
+  const [q1, q2] = ledger.state().threads[0].questions, t1 = ledger.state().threads[0];
+  const open = answerMessage(t1, q1, 'yes'), beaten = answerMessage(t1, q2, 'mine');
+  await ledger.apply({ type: 'resolve', question: 'q2', answer: 'theirs' });
+  const a = await branch(profile);
+  writeFileSync(join(a.dir, 'pending-inputs.json'), JSON.stringify([{ id: 'r1', text: open, date: new Date().toISOString() }, { id: 'r2', text: beaten, date: new Date().toISOString() }]));
+  await a.memory.close(); await a.release();
+  const warnings: string[] = [];
+  assert.deepEqual(await recoverBranches(profile, w => warnings.push(w)), [a.info.id]);
+  const after = new Ledger(profile).state().threads[0].questions;
+  assert.deepEqual([after[0].answer, after[0].answeredBy, after[1].answer], ['yes', 'user', 'theirs']);
+  const log = trunkLog(profile).map(e => e.text);
+  assert.ok(log.includes(open), 'the recorded answer goes in as it was');
+  assert.ok(log.some(t => t.endsWith('mine\n(Not recorded: q2 had already been answered by the agent: theirs. That answer stands in the ledger; ask the user which one counts.)')));
+  assert.match(warnings.join('\n'), /recovered answer to q2/);
 });

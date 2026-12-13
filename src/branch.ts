@@ -267,9 +267,9 @@ export async function recoverBranches(profile: string, warn: (text: string) => v
         store.append(entry); entries.push(entry); known.add(receipt);
       };
       const inputs = journal(join(dir, 'pending-inputs.json'));
-      for (const item of inputs) if (typeof item.id === 'string') log('user', String(item.text), String(item.date), item.id);
-      // An /optchat answer the branch never delivered says it is recorded: make it so, if its question is still open.
-      await recoverAnswers(new Ledger(profile), inputs.map(item => String(item.text)), warn);
+      // An /optchat answer the branch never delivered says it is recorded: make it so, or log it saying why not.
+      const { rewrites } = await recoverAnswers(new Ledger(profile), inputs.map(item => String(item.text)), warn);
+      for (const item of inputs) if (typeof item.id === 'string') log('user', rewrites.get(String(item.text)) ?? String(item.text), String(item.date), item.id);
       for (const item of journal(join(dir, 'pending-reports.json'))) {
         const text = typeof item === 'string' ? item : String(item.text);
         log('work', text, new Date().toISOString(), reportReceipt(text));

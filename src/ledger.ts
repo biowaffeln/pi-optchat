@@ -484,38 +484,61 @@ export function findAnswer(state: LedgerState, args: string): Pending & { answer
   throw new Error(`${thread.id} has ${open.length} open questions (${open.map(q => `${q.id}: ${quote(q.text, 80)}`).join('; ')}). Name one: ${answerHint(open[0])} <answer>.`);
 }
 /** The user message /optchat answer sends: it names the thread, quotes the question, and says the ledger has it already. */
+/** The last line of an /optchat answer message: what tells the agent the ledger has it. Only a message that still ends with it
+ * reads back as an answer; one rewritten to say it was not recorded doesn't. */
+const RECORDED = '(Recorded in the ledger as resolved by /optchat answer; no ledger resolve needed. Act on it.)';
 export function answerMessage(thread: Thread, q: Question, answer: string) {
   return [`[ledger answer] My answer to ${q.id} on thread ${thread.id}${thread.status === 'done' ? ' (done)' : ''} "${quote(thread.title, 120)}":`,
-    ...q.text.split('\n').map(line => `> ${line}`), answer,
-    '(Recorded in the ledger as resolved by /optchat answer; no ledger resolve needed. Act on it.)'].join('\n');
+    ...q.text.split('\n').map(line => `> ${line}`), answer, RECORDED].join('\n');
 }
-/** The question and answer an /optchat answer message carries, read back against the ledger: the header names the question,
- * and its quoted lines must match that question's text. Anything else (typed input, a question the ledger lacks) is undefined. */
+/** The question and answer an /optchat answer message carries, read back against the ledger: the header names the question and
+ * its thread, its quoted lines must match that question's text, and it must end with the RECORDED line. Anything else (typed
+ * input, a question the ledger lacks, a rewritten message) is undefined. */
 export function parseAnswerMessage(state: LedgerState, text: string): { question: string; answer: string } | undefined {
   const head = /^\[ledger answer\] My answer to (q\d+) on thread (t\d+)[^\n]*:\n/.exec(text);
-  if (!head) return undefined;
+  if (!head || !text.endsWith(`\n${RECORDED}`)) return undefined;
   const found = questionOf(state.threads, head[1]);
   if (!found || found.thread.id !== head[2]) return undefined;
-  const quoted = found.question.text.split('\n').map(line => `> ${line}\n`).join(''), body = text.slice(head[0].length);
-  if (!body.startsWith(quoted)) return undefined;
-  const lines = body.slice(quoted.length).split('\n');
-  if (lines.length < 2 || !lines.at(-1)!.startsWith('(')) return undefined;
-  return { question: head[1], answer: lines.slice(0, -1).join('\n') };
+  const quoted = found.question.text.split('\n').map(line => `> ${line}\n`).join(''), body = text.slice(head[0].length, -RECORDED.length - 1);
+  if (!body.startsWith(quoted) || body.length === quoted.length) return undefined;
+  return { question: head[1], answer: body.slice(quoted.length) };
 }
-/** Resolves, as the user's, the questions that journaled /optchat answer messages answer and that are still open: inputs a
- * session never delivered are recovered into memory, and an answer there must not read as recorded while the ledger says open.
- * Returns how many it resolved; one it can't write only warns. */
-export async function recoverAnswers(ledger: Ledger, texts: Iterable<string>, warn: (text: string) => void = () => {}) {
-  let resolved = 0;
-  for (const text of texts) {
-    const found = parseAnswerMessage(ledger.state(), text);
-    if (!found) continue;
-    const question = questionOf(ledger.state().threads, found.question)?.question;
-    if (!question || question.answered) continue;
-    try { await ledger.apply({ type: 'resolve', ...found }, 'user'); resolved++; }
-    catch (error) { if (!(error instanceof AlreadyAnswered)) warn(`Could not record the recovered answer to ${found.question}: ${error instanceof Error ? error.message : String(error)}`); }
+const notRecorded = (text: string, why: string) => `${text.slice(0, -RECORDED.length)}(Not recorded: ${why})`;
+export type Settled = { outcome: 'none' | 'recorded' | 'already' | 'beaten' | 'failed'; text: string; question?: string; detail?: string };
+/** Decides an /optchat answer message from the ledger alone, as it reaches the agent or is recovered into memory: records it
+ * (as the user's) if its question is still open, and otherwise returns the text rewritten so it never says "Recorded" for an
+ * answer the ledger doesn't hold. `text` is what the agent (or memory) should get; `detail` says why, for the user. */
+export async function settleAnswer(ledger: Pick<Ledger, 'state' | 'apply'>, text: string): Promise<Settled> {
+  const found = parseAnswerMessage(ledger.state(), text);
+  if (!found) return { outcome: 'none', text };
+  const { question } = found;
+  const decided = (q: Question): Settled => clean(found.answer) === q.answer ? { outcome: 'already', text, question }
+    : { outcome: 'beaten', question, detail: `${question} had already been answered by ${answeredBy(q, 'user')} (${q.answer})`,
+      text: notRecorded(text, `${question} had already been answered by ${answeredBy(q, 'agent')}: ${q.answer}. That answer stands in the ledger; ask the user which one counts.`) };
+  const current = questionOf(ledger.state().threads, question)!.question;
+  if (current.answered) return decided(current);
+  try { await ledger.apply({ type: 'resolve', ...found }, 'user'); return { outcome: 'recorded', text, question }; }
+  catch (error) {
+    if (error instanceof AlreadyAnswered) return decided(error.question);
+    const why = error instanceof Error ? error.message : String(error);
+    return { outcome: 'failed', question, detail: `the ledger could not record it (${why})`, text: notRecorded(text, `the ledger could not record it (${why}). Record it with ledger resolve ${question}.`) };
   }
-  return resolved;
+}
+/** Settles journaled /optchat answer messages that are recovered into memory (a quit or crash before the agent took them), so
+ * memory and the ledger agree: open questions are resolved, and the rest come back in `rewrites` (journaled text → text to log). */
+export async function recoverAnswers(ledger: Pick<Ledger, 'state' | 'apply'>, texts: Iterable<string>, warn: (text: string) => void = () => {}) {
+  let resolved = 0;
+  const rewrites = new Map<string, string>();
+  for (const text of texts) {
+    const settled = await settleAnswer(ledger, text);
+    if (settled.outcome === 'recorded') resolved++;
+    if (settled.text !== text) {
+      rewrites.set(text, settled.text);
+      const answer = parseAnswerMessage(ledger.state(), text)?.answer ?? text.slice(0, -RECORDED.length - 1).split('\n').at(-1);
+      warn(`A recovered answer to ${settled.question} (${answer}) was not recorded: ${settled.detail}.`);
+    }
+  }
+  return { resolved, rewrites };
 }
 /** Who answered a question, for the user ("you") or the agent ("the user"). */
 export const answeredBy = (q: Question, to: 'user' | 'agent') => q.answeredBy === 'user' ? (to === 'user' ? 'you' : 'the user') : who(q.answeredBy ?? 'agent');
