@@ -2,6 +2,13 @@
 
 Pi shows the entries newer than the version you last saw on its next launch after an update.
 
+## [Unreleased]
+
+- Thread ledger: the main agent keeps the open work as threads (status, agents, links, open questions) with a new `ledger` tool,
+  sees every open thread at the start of each turn, and ends messages after background work with the open questions.
+  `spawn` tasks take a `thread`, and those runs are recorded on it as they start and end. `/optchat ledger` shows it.
+  See docs/ledger.md.
+
 ## [0.11.6] - 2026-11-30
 
 - Profiles per folder: after you pick a profile in a new session, OptChat asks whether to always use it in that folder

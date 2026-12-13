@@ -16,6 +16,7 @@ import type { ModelChoice } from './compactor.ts';
 import { cachePayload } from './cache.ts';
 import { CUT_OFF, reportHead, RunHistory, isRunning, transition, sessionMessages, type RunInfo, type RunState } from './runs.ts';
 import { UsageLedger } from './usage.ts';
+import { RECORDED_RUN_STATES } from './ledger.ts';
 import { fullChat, refreshFraction, textContent } from './transcript.ts';
 import { Type, type Static } from 'typebox';
 import { result } from './tools.ts';
@@ -54,6 +55,8 @@ interface Options { parentSession?: string; usage?: UsageLedger; createSession?:
   settings?: () => Partial<Settings>;
   /** The roles a task may name; none when unset. */
   roles?: () => Roles;
+  /** Called when a run that names a ledger thread starts, resumes, pauses or ends (see RECORDED_RUN_STATES), to record it there. */
+  onRun?: (run: RunInfo) => void;
   /** The sandbox a read-only child's bash runs in; `findSandbox` when unset. Undefined from it means no bash. */
   sandbox?: () => Sandbox | undefined }
 
@@ -73,17 +76,20 @@ export const taskDirectory = (cwd: string, path = '.', windows = process.platfor
   resolve(cwd, path.replace(windows ? /^~(?=$|[\\/])/ : /^~(?=$|\/)/, homedir()));
 const TITLE_DOC = 'Short label shown to the user, e.g. "Fix steering bug"';
 const CWD_DOC = 'Project directory the subagent works in (~ allowed); its AGENTS.md files load from there. Defaults to your current directory.';
-/** The spawn tools' tasks. What a task leaves out of model and thinking is the profile's subagent choice. */
-export const TASKS = Type.Array(Type.Object({ task: Type.String(), title: Type.Optional(Type.String({ description: TITLE_DOC })), cwd: Type.Optional(Type.String({ description: CWD_DOC })),
+const TASK_FIELDS = { task: Type.String(), title: Type.Optional(Type.String({ description: TITLE_DOC })), cwd: Type.Optional(Type.String({ description: CWD_DOC })),
   role: Type.Optional(Type.String({ description: 'A role from your instructions (scout, reviewer, ...): presets model, thinking, tools and memory for the task. Pick one freely when it fits; fields set on the task override it.' })),
   model: Type.Optional(Type.String({ description: 'Leave unset for the role\'s or the profile\'s subagent model (named in your instructions). Set only when the user asks for a model, as provider/id from models().' })),
   thinking: Type.Optional(StringEnum(THINKING, { description: 'Leave unset for the role\'s or the profile\'s subagent level. Set only when the user asks for one.' })),
   tools: Type.Optional(StringEnum(TOOL_SETS, { description: '"all" (default) or "readonly": only read, grep, find, ls and bash (no edit, write or extension tools), with bash run in a sandbox that blocks file writes outside temp directories. Without a sandbox (macOS sandbox-exec, Linux bwrap) bash is left out. The network stays open. If you are read-only yourself, your subagents are too, even with "all".' })),
   memory: Type.Optional(Type.Boolean({ description: 'Default true: the subagent gets the memory view and zoom/date. false: only your task text (plus AGENTS.md and skills), so write a complete brief.' })),
-  isolation: Type.Optional(StringEnum(['worktree'] as const, { description: '"worktree": the subagent works in its own git worktree on a new branch optchat/<id> from the HEAD of the repo holding cwd. On finish, its changes are committed on that branch (named in its report); with none, worktree and branch are removed.' })) }), { minItems: 1 });
-export type Task = Static<typeof TASKS>[number];
+  isolation: Type.Optional(StringEnum(['worktree'] as const, { description: '"worktree": the subagent works in its own git worktree on a new branch optchat/<id> from the HEAD of the repo holding cwd. On finish, its changes are committed on that branch (named in its report); with none, worktree and branch are removed.' })) };
+/** The spawn tools' tasks. What a task leaves out of model and thinking is the profile's subagent choice. */
+export const TASKS = Type.Array(Type.Object(TASK_FIELDS), { minItems: 1 });
+/** The main agent's tasks, which may name a ledger thread (src/ledger.ts) to record the run on. */
+export const MAIN_TASKS = Type.Array(Type.Object({ ...TASK_FIELDS, thread: Type.Optional(Type.String({ description: 'A ledger thread id (t1, t2, …): the run is recorded on that thread, started and finished. Create the thread with ledger first.' })) }), { minItems: 1 });
+export type Task = Static<typeof MAIN_TASKS>[number];
 /** A task with its role, model and options resolved: task fields win over the role, the role over the profile's defaults. */
-interface Resolved { task: string; title?: string; cwd?: string; model: Model<Api>; thinking: ModelChoice['thinking']; role?: string; tools: ToolSet; memory: boolean; isolation?: 'worktree' }
+interface Resolved { task: string; title?: string; cwd?: string; thread?: string; model: Model<Api>; thinking: ModelChoice['thinking']; role?: string; tools: ToolSet; memory: boolean; isolation?: 'worktree' }
 /** What open() builds a child session with, new or resumed. */
 interface ChildOptions { tools: ToolSet; memory: boolean; worktree?: Worktree }
 /** The tool beside spawn that lists what a task's `model` may be. */
@@ -109,6 +115,7 @@ export const loadedBuiltins = (pi: Pick<ExtensionAPI, 'getCommands' | 'getAllToo
   .map(item => item.sourceInfo?.path ?? '').filter(path => path.startsWith(PREFIX) && Object.hasOwn(BUILTINS, path.slice(PREFIX.length))).map(path => path.slice(PREFIX.length)));
 /** Fresh built-in extensions for one session, as `builtin:<name>` resources, so the session's own settings still apply. */
 export const builtinExtensions = (names: Iterable<string>): InlineExtension[] => [...new Set(names)].flatMap(name => {
+  // SAFETY: the SDK module is a plain namespace object; the export is checked to be a function before it is called.
   const create = Object.hasOwn(BUILTINS, name) ? (sdk as unknown as Record<string, unknown>)[BUILTINS[name]] : undefined;
   return typeof create === 'function' ? [{ name, factory: create(), replaceable: true, builtin: true }] : [];
 });
@@ -198,7 +205,7 @@ export class Children {
       // A role's model is never swapped for another: the role was picked for it.
       if (!model || named && !this.registry.hasConfiguredAuth(model)) throw new Error(`${task.model === undefined && role?.model ? `Task ${i + 1}: role ${task.role}'s model is unavailable: ${name}. Pick another role or name a model. ` : `Subagent model unavailable: ${name}. `}Models you can use: ${this.registry.getAvailable().map(m => `${m.provider}/${m.id}`).join(', ') || 'none'}.`);
       const tools = parentTools === 'readonly' ? 'readonly' : task.tools ?? role?.tools ?? 'all';
-      return { task: task.task, title: task.title, cwd: task.cwd, model, thinking: task.thinking ?? role?.thinking ?? profile.thinking, role: task.role, tools,
+      return { task: task.task, title: task.title, cwd: task.cwd, ...task.thread !== undefined && { thread: task.thread }, model, thinking: task.thinking ?? role?.thinking ?? profile.thinking, role: task.role, tools,
         memory: task.memory ?? role?.memory ?? true, isolation: task.isolation };
     });
   }
@@ -248,7 +255,16 @@ export class Children {
   get working() { return [...this.running.values()].filter(live => isRunning(live.info)).map(live => live.info); }
   subscribe(listener: () => void) { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
   private changed() { for (const listener of this.listeners) listener(); }
-  private save(info: RunInfo) { this.history.save(info); this.changed(); }
+  /** The last state each run reported to its thread, so a repeated save reports nothing. */
+  private readonly reported = new Map<string, RunState>();
+  private save(info: RunInfo) {
+    this.history.save(info); this.changed();
+    if (!info.thread || !this.options.onRun || !RECORDED_RUN_STATES.includes(info.state) || this.reported.get(info.id) === info.state) return;
+    // A cut-off run is reported once it is interrupted, not as the stop on the way there.
+    if (info.state === 'stopped' && info.cutOff) return;
+    this.reported.set(info.id, info.state);
+    try { this.options.onRun(info); } catch (error) { this.warn(`Could not record ${info.id} on ledger thread ${info.thread}: ${String(error)}`); }
+  }
   private observe(live: LiveRun, event: AgentSessionEvent) {
     try {
       live.updated = Date.now();
@@ -349,7 +365,7 @@ export class Children {
         const title = oneLine(task.title ?? '').replace(/[[\]]/g, '').trim().slice(0, 128).trimEnd();
         const info: RunInfo = { id, task: task.task, ...(title ? { title } : {}), cwd: directory, model: `${task.model.provider}/${task.model.id}`, thinking: session.thinkingLevel,
           parentSession: this.options.parentSession ?? '', parentId, depth, sessionFile: session.sessionFile, started: Date.now(), state: 'running', guidance: [],
-          ...task.role !== undefined && { role: task.role }, tools: task.tools, memory: task.memory, ...worktree && { worktree } };
+          ...task.role !== undefined && { role: task.role }, ...task.thread !== undefined && { thread: task.thread }, tools: task.tools, memory: task.memory, ...worktree && { worktree } };
         const live: LiveRun = { session, info, updated: Date.now(), tools: new Map(), pendingReports: [], pendingGuidance: [] };
         launched.push(live); this.save(info); this.running.set(id, live);
         this.launching--; reserved--;

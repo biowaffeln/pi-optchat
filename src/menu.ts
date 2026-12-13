@@ -5,7 +5,7 @@ import { count, oneLine } from './inspector.ts';
 import { frame, showModel } from './settings-page.ts';
 
 /** What `/optchat` offers, in menu order; each is also `/optchat <action>`. */
-export const ACTIONS = ['profile', 'settings', 'model', 'agents', 'usage', 'activity', 'instructions', 'browse', 'merge', 'import'] as const;
+export const ACTIONS = ['profile', 'settings', 'model', 'agents', 'usage', 'activity', 'ledger', 'instructions', 'browse', 'merge', 'import'] as const;
 /** Shown last, and only when an entry in ~/.optchat/folders.json applies to the session's folder. */
 export const FORGET = 'forget folder' as const;
 export type MenuAction = typeof ACTIONS[number] | typeof FORGET;
@@ -16,6 +16,7 @@ const DESCRIPTIONS: Record<typeof ACTIONS[number], string> = {
   agents: 'Live agent tree and saved runs',
   usage: 'Token usage and cost estimates',
   activity: 'Memory gauge and running agents',
+  ledger: 'Open threads, their agents and questions',
   instructions: 'Edit this profile\'s AGENTS.md',
   browse: 'Open a readable snapshot of memory',
   merge: 'Share this session with the profile now',

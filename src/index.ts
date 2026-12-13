@@ -9,14 +9,15 @@ import { Memory, type Compressor } from './memory.ts';
 import { atomicWrite } from './store.ts';
 import { createCompressor, type ModelChoice } from './compactor.ts';
 import { createProfile, instructions, isWindows, lastProfile, listProfiles, loadConfig, profilePath, rememberProfile, saveConfig, type ProfileConfig } from './profiles.ts';
-import { allowSearch, CONTINUITY, IMPORT_GUIDANCE, MASTER, modelsHint, PEERS_DOC, SEARCH_DOC, TURN_REFRESHED, VIEW_DOC } from './prompts.ts';
+import { allowSearch, CONTINUITY, IMPORT_GUIDANCE, LEDGER_DOC, MASTER, modelsHint, PEERS_DOC, SEARCH_DOC, TURN_REFRESHED, VIEW_DOC } from './prompts.ts';
 import { cachePayload, record } from './cache.ts';
 import { saveImages } from './images.ts';
 import { asUser, boundedMessage, atWork, buildContext, logMessage, NOTE_TYPE, previousExchange, refreshedRun, refreshBudget, refreshFraction, refreshPoint, reportReceipt, REPORT_RECEIPT, REPORT_TYPE, RUN_BOUNDARY, textContent, typedText } from './transcript.ts';
 import { registerNoteRenderer, registerReportRenderer, type NoteDetails, type ReportDetails } from './report-message.ts';
 import { memoryTools, result, searchTool } from './tools.ts';
 import { askPeer, livePeers, logNotes, notePeer, noteReceipt, notesText, peekNotes, peersText, publishTurn, publishView, turnLines, type Note } from './peers.ts';
-import { Children, loadedBuiltins, modelsTool, refreshContextFiles, TASKS } from './agents.ts';
+import { Children, loadedBuiltins, MAIN_TASKS, modelsTool, refreshContextFiles } from './agents.ts';
+import { Ledger, ledgerBlock, ledgerReport, ledgerTool } from './ledger.ts';
 import { isActiveRun, type RunInfo } from './runs.ts';
 import { exportBrowser } from './browser.ts';
 import { Inbox } from './inbox.ts';
@@ -45,7 +46,7 @@ const promptFor = (prompt: string, { previousExchange, memorySearch }: ProfileCo
 interface Branch { dir: string; info: BranchInfo; release: () => Promise<void>; setStatus: (status: Record<string, unknown>) => void;
   merged: number; seen: number; length: number; changed: number }
 interface Active { name: string; session: string; dir: string; config: ProfileConfig; memory: Memory; inbox: Inbox; children: Children; usage: UsageLedger;
-  branch: Branch; compress: Compressor }
+  branch: Branch; compress: Compressor; ledger: Ledger }
 /** How often an open session checks whether it has been idle long enough to merge. OPTCHAT_IDLE_MS (milliseconds) overrides
  * the Merge when idle setting, for tests. */
 const idleMs = (config: ProfileConfig) => process.env.OPTCHAT_IDLE_MS ? Number(process.env.OPTCHAT_IDLE_MS) : config.idleMergeMinutes * 60_000;
@@ -355,8 +356,14 @@ export default function optchat(pi: ExtensionAPI) {
       const inbox = new Inbox(started.dir);
       const recoveredInputs = pendingImport(dir) ? 0 : inbox.recover(memory);
       if (recoveredInputs) ctx.ui.notify(`Recovered ${recoveredInputs} unanswered inputs into ${name}'s memory. Ask to continue them when ready.`, 'info');
+      const ledger = new Ledger(dir);
+      // Runs spawned on a ledger thread are recorded there as they start, pause and end; a failed write only warns.
+      const onRun = (info: RunInfo) => {
+        if (info.thread) void ledger.apply({ type: 'run', thread: info.thread, run: info.id, state: info.state, title: info.title }, 'optchat')
+          .catch(error => ctx.ui.notify(`OptChat could not record ${info.id} on ledger thread ${info.thread}: ${errorText(error)}`, 'warning'));
+      };
       const children = new Children(memory, ctx.modelRegistry, () => config.subagent, () => `${instructions(dir)}\n\n${IMPORT_GUIDANCE}`,
-        deliverReport, text => ctx.ui.notify(text, 'error'), started.dir, { parentSession: sessionId, usage, builtins: () => loadedBuiltins(pi), settings: () => config, roles: () => config.roles ?? {}, hold: holdReports });
+        deliverReport, text => ctx.ui.notify(text, 'error'), started.dir, { parentSession: sessionId, usage, builtins: () => loadedBuiltins(pi), settings: () => config, roles: () => config.roles ?? {}, hold: holdReports, onRun });
       const loggedReports = new Set(memory.root.map(e => e.receipt));
       // Reports a crash held back with their unfinished siblings are delivered now, as they are.
       reports = saved.map(s => typeof s === 'string' ? { text: s } : { text: s.text, count: s.count })
@@ -364,7 +371,7 @@ export default function optchat(pi: ExtensionAPI) {
       atomicWrite(pending, JSON.stringify(reports));
       rememberProfile(name);
       const branch: Branch = { ...started, merged: memory.root.length, seen: memory.batches, length: memory.root.length, changed: Date.now() };
-      active = { name, session: sessionId, dir, config, memory, inbox, children, usage, branch, compress }; fault = undefined; idle = () => ctx.isIdle();
+      active = { name, session: sessionId, dir, config, memory, inbox, children, usage, branch, compress, ledger }; fault = undefined; idle = () => ctx.isIdle();
       share(ctx);
       try { publishView(started.dir, memory.render()); } catch { /* published again after each turn */ }
       await restoreMain(ctx, active);
@@ -486,7 +493,7 @@ export default function optchat(pi: ExtensionAPI) {
     const a = required();
     // Pi's own prompt sections (AGENTS.md files, skills, cwd) stay; the profile's instructions go last.
     syncSearch(a.config);
-    event.systemPromptOptions.customPrompt = allowSearch(`${MASTER}\n\n${modelsHint(a.config.subagent, a.config.roles ?? {})}\n\n${PEERS_DOC}\n\n${VIEW_DOC}${a.config.previousExchange ? CONTINUITY : ''}${a.config.memorySearch ? SEARCH_DOC : ''}`, a.config.memorySearch);
+    event.systemPromptOptions.customPrompt = allowSearch(`${MASTER}\n\n${modelsHint(a.config.subagent, a.config.roles ?? {})}\n\n${PEERS_DOC}\n\n${LEDGER_DOC}\n\n${VIEW_DOC}${a.config.previousExchange ? CONTINUITY : ''}${a.config.memorySearch ? SEARCH_DOC : ''}`, a.config.memorySearch);
     event.systemPromptOptions.sections.instructions = `${instructions(a.dir)}\n\n${IMPORT_GUIDANCE}`;
     refreshContextFiles(event.systemPromptOptions);
     prompt = event.systemPrompt;
@@ -588,7 +595,7 @@ export default function optchat(pi: ExtensionAPI) {
         ctx.ui.notify(`OptChat moved ${Math.round(size / 4000)}k tokens of this turn into memory (${((Date.now() - began) / 1000).toFixed(1)}s).`, 'info');
       }
       // Built on every call, unlike the view, so it is never out of date; it goes last, after everything cached.
-      return { messages: buildContext(event.messages, refreshedRun(run, keep, TURN_REFRESHED), view, promptFor(prompt, a.config), previous, atWork(a.children.working)) };
+      return { messages: buildContext(event.messages, refreshedRun(run, keep, TURN_REFRESHED), view, promptFor(prompt, a.config), previous, statusLine(a)) };
     } catch (error) {
       // Pi catches extension errors. Explicitly abort so it cannot fall back to old context.
       ctx.abort();
@@ -597,6 +604,12 @@ export default function optchat(pi: ExtensionAPI) {
       return { messages: [{ role: 'system', content: 'OptChat context unavailable. Stop.', timestamp: 0 }] };
     }
   });
+  /** The uncached status message that ends a request with new input: the agents at work, then the ledger's open threads. */
+  const statusLine = (a: Active) => {
+    let ledger: string | undefined;
+    try { ledger = ledgerBlock(a.ledger.state()); } catch { /* the ledger is a help, never a reason to fail a turn */ }
+    return [atWork(a.children.working), ledger].filter(Boolean).join('\n\n') || undefined;
+  };
   pi.on('before_provider_request', (event, ctx) => ctx.model?.api === 'anthropic-messages' ? cachePayload(event.payload) : event.payload);
   pi.on('cache_warming_decision', () => ({ action: 'stop' }));
   pi.on('session_before_compact', (_event, ctx) => {
@@ -642,13 +655,16 @@ export default function optchat(pi: ExtensionAPI) {
   };
   pi.registerTool({ name: 'spawn', label: 'Spawn background agents',
     description: 'Start background subagents, returning IDs immediately. Use only when the user asks. Give each task the cwd of the project it works on, so the subagent starts there with that project\'s AGENTS.md. A task may pick a role from your instructions (it presets model, thinking, tools and memory); leave model and thinking unset otherwise, and name a model only when the user asks, with an id from models(). Each receives the current memory view and read-only zoom/date unless memory is false. tools "readonly" drops edit and write but keeps bash, so it is not a sandbox. isolation "worktree" runs the task in its own git worktree and branch. Whether children may delegate further, and how many agents may run at once, is set per profile. Completion reports arrive automatically; never poll or sleep waiting for them.',
-    parameters: Type.Object({ tasks: TASKS }),
+    parameters: Type.Object({ tasks: MAIN_TASKS }),
     async execute(_id, args, signal, _update, ctx) {
-      const text = await required().children.start(args.tasks, ctx.cwd, signal); status(ctx);
+      const a = required();
+      a.ledger.require(args.tasks.flatMap(task => task.thread ?? []));
+      const text = await a.children.start(args.tasks, ctx.cwd, signal); status(ctx);
       return result(text);
     },
   });
   pi.registerTool(modelsTool(() => required().children));
+  pi.registerTool(ledgerTool(() => required().ledger));
   pi.registerTool({ name: 'peers', label: 'Other sessions', description: 'List the other Pi sessions open on this profile right now: id, working directory, whether they are working, and their latest memory lines.',
     parameters: Type.Object({}),
     async execute() { const a = required(); return result(peersText(await livePeers(a.dir, a.branch.info.id))); },
@@ -805,6 +821,11 @@ export default function optchat(pi: ExtensionAPI) {
         : `Nothing new to merge: ${a.name}'s shared memory already has everything this session said.`, 'info');
       status(ctx); return;
     }
+    if (action === 'ledger' || action === 'ledger all') {
+      const a = required();
+      ctx.ui.notify(ledgerReport(a.ledger.state(), { all: action === 'ledger all' }), 'info');
+      return;
+    }
     if (action === 'model') return pickModel(ctx, 'compactor');
     if (action === 'agents model') return pickModel(ctx, 'subagent');
     if (action === 'agents' || action === 'usage' || action === 'activity') return inspect(ctx, action);
@@ -820,7 +841,7 @@ export default function optchat(pi: ExtensionAPI) {
       if (ctx.hasUI) execFile(isWindows ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open', [file], error => { if (error && (!isWindows || error.code === 'ENOENT')) ctx.ui.notify(`Open ${file}`, 'info'); });
       ctx.ui.notify(file, 'info'); return;
     }
-    if (action) throw new Error('Use /optchat [profile|settings|model|agents|usage|activity|instructions|browse|import|undo|forget folder].');
+    if (action) throw new Error('Use /optchat [profile|settings|model|agents|usage|activity|ledger|instructions|browse|import|undo|forget folder].');
   };
   /** Takes back the user's last message and the reply to it (src/undo.ts), and puts the message back in the editor. */
   const undo = async (ctx: ExtensionCommandContext) => {
@@ -887,8 +908,8 @@ export default function optchat(pi: ExtensionAPI) {
   pi.registerCommand('undo', { description: 'Take back your last message and the reply to it (only while it is not yet in the shared memory)',
     handler: async (_args, ctx) => { try { await undo(ctx); } catch (error) { ctx.ui.notify(errorText(error), 'error'); } },
   });
-  pi.registerCommand('optchat', { description: 'OptChat profiles, settings, models, agents, instructions, memory browser, and imports',
-    getArgumentCompletions: prefix => ['profile', 'settings', 'model', 'agents', 'agents model', 'usage', 'activity', 'instructions', 'browse', 'merge', 'import', 'undo', 'forget folder'].filter(s => s.startsWith(prefix)).map(value => ({ value, label: value })),
+  pi.registerCommand('optchat', { description: 'OptChat profiles, settings, models, agents, ledger, instructions, memory browser, and imports',
+    getArgumentCompletions: prefix => ['profile', 'settings', 'model', 'agents', 'agents model', 'usage', 'activity', 'ledger', 'ledger all', 'instructions', 'browse', 'merge', 'import', 'undo', 'forget folder'].filter(s => s.startsWith(prefix)).map(value => ({ value, label: value })),
     handler: async (args, ctx) => { try { await command(args, ctx); } catch (error) { ctx.ui.notify(errorText(error), 'error'); } },
   });
 }

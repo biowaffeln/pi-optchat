@@ -22,6 +22,8 @@ export interface RunInfo {
   cutOff?: boolean;
   /** Spawn options, kept so a resumed run gets them again. Missing on runs saved before they existed: no role, all tools, memory on, no isolation. */
   role?: string; tools?: ToolSet; memory?: boolean;
+  /** The ledger thread (src/ledger.ts) the main agent's spawn attached it to; its state changes are recorded there. */
+  thread?: string;
   /** Set for isolation "worktree": the child's own worktree and branch. `cwd` is inside `worktree.path`. */
   worktree?: Worktree;
   /** `from` is missing on runs saved before senders were recorded. */
@@ -57,6 +59,7 @@ function isRun(value: unknown): value is RunInfo {
     && (value.report === undefined || typeof value.report === 'string')
     && (value.cutOff === undefined || typeof value.cutOff === 'boolean')
     && (value.role === undefined || typeof value.role === 'string')
+    && (value.thread === undefined || typeof value.thread === 'string')
     && (value.tools === undefined || TOOL_SETS.includes(value.tools as ToolSet))
     && (value.memory === undefined || typeof value.memory === 'boolean')
     && (value.worktree === undefined || record(value.worktree) && ['repo', 'path', 'branch', 'base'].every(k => typeof (value.worktree as Record<string, unknown>)[k] === 'string'))
