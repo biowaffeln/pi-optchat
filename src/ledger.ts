@@ -8,6 +8,7 @@ import { Type, type Static } from 'typebox';
 import { StringEnum } from '@earendil-works/pi-ai';
 import { result } from './tools.ts';
 import { STATUS } from './prompts.ts';
+import { machineId } from './machine.ts';
 
 // The thread ledger (docs/ledger.md): open work as threads, kept in an append-only event log per profile, with the folded
 // state beside it for readers that don't want to fold the log themselves.
@@ -23,8 +24,9 @@ const VERSION = 1;
 
 export interface Question { id: string; text: string; recommendation?: string; options?: string[]; asked: string; answered?: string; answer?: string }
 export interface Link { ref: string; label?: string }
-/** `pid`: the process whose session runs it, so a reader can tell a run whose session died from one still going. */
-export interface ThreadRun { id: string; title?: string; state: RunState; started: string; ended?: string; pid?: number }
+/** `pid`: the process whose session runs it, so a reader can tell a run whose session died from one still going. `machine`: the
+ * computer that process runs on (see machineId), since a pid means nothing on another one; runs recorded without it are taken as this one's. */
+export interface ThreadRun { id: string; title?: string; state: RunState; started: string; ended?: string; pid?: number; machine?: string }
 export interface Thread {
   id: string; title: string; status: ThreadStatus; cwd?: string; created: string; updated: string;
   runs: ThreadRun[]; links: Link[]; questions: Question[]; log: { at: string; text: string }[];
@@ -39,7 +41,7 @@ type Body =
   | { type: 'resolve'; question: string; answer: string }
   | { type: 'link'; ref: string; label?: string }
   | { type: 'note'; text: string }
-  | { type: 'run'; run: string; state: RunState; title?: string; pid?: number }
+  | { type: 'run'; run: string; state: RunState; title?: string; pid?: number; machine?: string }
   | { type: 'close'; note?: string };
 export type LedgerEvent = { v: number; at: string; by: string; thread: string } & Body;
 
@@ -57,7 +59,7 @@ export function isEvent(value: unknown): value is LedgerEvent {
     case 'link': return str(value.ref) && opt(value.label);
     case 'note': return str(value.text);
     case 'run': return str(value.run) && runStates.includes(value.state as RunState) && opt(value.title)
-      && (value.pid === undefined || Number.isInteger(value.pid) && (value.pid as number) > 0);
+      && (value.pid === undefined || Number.isInteger(value.pid) && (value.pid as number) > 0) && opt(value.machine);
     case 'close': return opt(value.note);
     default: return false;
   }
@@ -122,7 +124,8 @@ export function fold(events: readonly LedgerEvent[], lines = events.length): Led
         if (run) {
           run.state = e.state; if (e.title) run.title = e.title; if (e.state === 'running') run.started = e.at; if (ended) run.ended = ended; else delete run.ended;
           if (e.pid) run.pid = e.pid; else delete run.pid;
-        } else thread.runs.push({ id: e.run, ...e.title && { title: e.title }, state: e.state, started: e.at, ...ended && { ended }, ...e.pid && { pid: e.pid } });
+          if (e.machine) run.machine = e.machine; else delete run.machine;
+        } else thread.runs.push({ id: e.run, ...e.title && { title: e.title }, state: e.state, started: e.at, ...ended && { ended }, ...e.pid && { pid: e.pid }, ...e.machine && { machine: e.machine } });
       }
     }
     thread.updated = e.at; updated = e.at;
@@ -147,7 +150,7 @@ export type Change =
   | { type: 'resolve'; question: string; answer: string }
   | { type: 'link'; thread: string; ref: string; label?: string }
   | { type: 'note'; thread: string; text: string }
-  | { type: 'run'; thread: string; run: string; state: RunState; title?: string; pid?: number }
+  | { type: 'run'; thread: string; run: string; state: RunState; title?: string; pid?: number; machine?: string }
   | { type: 'close'; thread: string; note?: string };
 
 const clean = (text: string | undefined) => text?.replace(/\s+/g, ' ').trim() || undefined;
@@ -221,7 +224,7 @@ export class Ledger {
       }
       case 'link': find(change.thread); event = { ...base, thread: change.thread, type: 'link', ref: need(change.ref, 'A ref'), ...clean(change.label) && { label: clean(change.label) } }; break;
       case 'note': find(change.thread); event = { ...base, thread: change.thread, type: 'note', text: need(change.text, 'The note') }; break;
-      case 'run': find(change.thread); event = { ...base, thread: change.thread, type: 'run', run: change.run, state: change.state, ...clean(change.title) && { title: clean(change.title) }, ...change.pid && { pid: change.pid } }; break;
+      case 'run': find(change.thread); event = { ...base, thread: change.thread, type: 'run', run: change.run, state: change.state, ...clean(change.title) && { title: clean(change.title) }, ...change.pid && { pid: change.pid }, ...change.machine && { machine: change.machine } }; break;
       case 'close': settled(change.thread); event = { ...base, thread: change.thread, type: 'close', ...clean(change.note) && { note: clean(change.note) } }; break;
     }
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
@@ -238,7 +241,7 @@ export class Ledger {
 /** Records a run's new state on its thread, from this process; what OptChat passes Children as `onRun`. A failed write only warns. */
 export function recordRun(ledger: Ledger, info: Pick<RunInfo, 'id' | 'state' | 'title' | 'thread'>, warn: (text: string) => void) {
   if (!info.thread) return;
-  void ledger.apply({ type: 'run', thread: info.thread, run: info.id, state: info.state, title: info.title, pid: process.pid }, 'optchat')
+  void ledger.apply({ type: 'run', thread: info.thread, run: info.id, state: info.state, title: info.title, pid: process.pid, machine: machineId() }, 'optchat')
     .catch((error: unknown) => warn(`OptChat could not record ${info.id} on ledger thread ${info.thread}: ${error instanceof Error ? error.message : String(error)}`));
 }
 
@@ -255,8 +258,10 @@ const day = (iso: string, now: Date) => {
 };
 const quote = (text: string, max: number) => { const flat = text.replace(/\s+/g, ' ').trim(); return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat; };
 /** A run as a reader should see it: one recorded running or paused by a process that is gone was cut off with its session, and
- * no one is left to record that (its branch is only recovered when it is opened again). */
+ * no one is left to record that until the next session starts on the profile. Only a process on this machine can be checked: a
+ * run another machine records (a profile shared across hosts or containers) is taken at its word, as branch.ts does. */
 export function seenRun(run: ThreadRun, alive: (pid: number) => boolean = pidAlive): ThreadRun & { gone?: true } {
+  if (run.machine !== undefined && run.machine !== machineId()) return run;
   return (run.state === 'running' || run.state === 'paused') && run.pid !== undefined && !alive(run.pid) ? { ...run, state: 'interrupted', gone: true } : run;
 }
 const isLive = (run: ThreadRun) => run.state === 'running' || run.state === 'paused';
@@ -295,7 +300,12 @@ export function renderThread(thread: Thread, { full = false, now = new Date(), a
 }
 /** Status order: what waits on the user first, parked last. */
 const ORDER: Record<ThreadStatus, number> = { 'needs-user': 0, 'in-review': 1, running: 2, parked: 3, done: 4 };
-const sorted = (threads: Thread[]) => [...threads].sort((a, b) => ORDER[a.status] - ORDER[b.status] || b.updated.localeCompare(a.updated));
+/** Threads with an open question come first whatever their status says (an agent may ask without setting needs-user), then by
+ * status, then the latest first. */
+const sorted = (threads: Thread[]) => [...threads].sort((a, b) =>
+  Number(!openQuestions(a).length) - Number(!openQuestions(b).length) || ORDER[a.status] - ORDER[b.status] || b.updated.localeCompare(a.updated));
+/** A thread named in passing: its id, status and how many questions wait on the user. */
+const brief = (t: Thread) => { const n = openQuestions(t).length; return `${t.id} (${t.status}${n ? `, ${n} open question${n === 1 ? '' : 's'}` : ''})`; };
 const notDone = (state: LedgerState) => sorted(state.threads.filter(t => t.status !== 'done'));
 
 /** Label of the ledger block in the status message (see AT_WORK). */
@@ -315,7 +325,7 @@ export function ledgerBlock(state: LedgerState, render: Render = {}) {
     parts.push(text); size += text.length + 1;
   }
   const rest = open.slice(i);
-  if (rest.length) parts.push(`+${rest.length} more open: ${rest.map(t => `${t.id} (${t.status})`).join(', ')}. ledger list shows them all.`);
+  if (rest.length) parts.push(`+${rest.length} more open: ${rest.map(brief).join(', ')}. ledger list shows them all.`);
   return parts.join('\n');
 }
 /** Every open thread in short, then how many are done: the ledger tool's `list`. */

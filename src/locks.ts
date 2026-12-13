@@ -81,7 +81,11 @@ export async function takeLock(path: string, describe: () => string) {
       let now; try { now = statSync(path); } catch { now = undefined; }
       // An inode number alone can be reused at once (ext4), so the file's device and birth time must match too.
       if (now && (now.ino !== before.ino || now.dev !== before.dev || now.birthtimeMs !== before.birthtimeMs || now.ctimeMs !== before.ctimeMs)) throw new LockBusy('a process that just took it');
-      if (now) unlinkSync(path);
+      // Another process recovering the same dead lock may unlink it first: then it is that process's to take.
+      if (now) {
+        try { unlinkSync(path); }
+        catch (error) { if (error instanceof Error && 'code' in error && error.code === 'ENOENT') throw new LockBusy('a process that just took it'); throw error; }
+      }
     }
     // Another process can bind between our unlink and listen; it holds the lock now.
     try { await listen(); }
