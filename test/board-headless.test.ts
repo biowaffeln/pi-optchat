@@ -143,3 +143,39 @@ test('an answer recorded while no session is open is delivered when the next one
     assert.equal(readOutbox(dir)[0].claims.length, 1);
   } finally { await second.close(); }
 });
+
+test('a one-shot print run neither claims nor serves: a waiting answer stays for an interactive or RPC session', async () => {
+  const dir = fixture('oneshot');
+  const ledger = new Ledger(dir);
+  await ledger.apply({ type: 'create', title: 'Print thread' });
+  await ledger.apply({ type: 'ask', thread: 't1', text: 'Ship it?' });
+  const { submit } = await import('../src/board/outbox.ts');
+  await submit(dir, { kind: 'answer', request: 'r1', question: 'q1', answer: 'yes' });
+  const pi = await headless('print', { flag: 'oneshot' });
+  try {
+    await pi.ask('hello');
+    await new Promise(r => setTimeout(r, 1500));
+    assert.ok(!pi.sent.some(m => m.includes('[ledger answer] My answer')), 'the answer is not run in the print session');
+    assert.equal(readOutbox(dir)[0].claims.length, 0);
+    await pi.ask('/optchat board');
+    assert.match(pi.notes.at(-1) ?? '', /needs an interactive or RPC session/);
+  } finally { await pi.close(); }
+});
+
+test('the same board message twice reaches the model twice', async () => {
+  const dir = fixture('twice'), port = await freePort();
+  process.env.OPTCHAT_BOARD_PORT = String(port);
+  const ledger = new Ledger(dir);
+  await ledger.apply({ type: 'create', title: 'Twice thread' });
+  const pi = await headless('rpc', { flag: 'twice' });
+  try {
+    await pi.ask('/optchat board');
+    const token = (JSON.parse(readFileSync(boardConfigFile(dir), 'utf8')) as { token: string }).token;
+    const calls = () => pi.sent.filter(m => m.includes('You are OptChat') && m.includes('[board message] On thread t1')).length;
+    for (const request of ['m1', 'm2']) {
+      const before = calls();
+      assert.equal((await post(port, '/api/message', token, { request, thread: 't1', text: 'continue' })).status, 200);
+      assert.ok(await until(() => calls() > before), `${request} reaches the model`);
+    }
+  } finally { await pi.close(); delete process.env.OPTCHAT_BOARD_PORT; }
+});

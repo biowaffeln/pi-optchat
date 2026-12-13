@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { Ledger, parseEvents } from '../src/ledger.ts';
 import { appendJson } from '../src/store.ts';
 import { machineId } from '../src/machine.ts';
-import { Mailbox, outboxFile, readOutbox, repair, submit, BoardError, type MailboxOptions } from '../src/board/outbox.ts';
+import { compact, finishItem, Mailbox, outboxFile, readOutbox, repair, submit, BoardError, type MailboxOptions } from '../src/board/outbox.ts';
 import { BoardServer, BoardSession, boardConfigFile, probe, readBoardConfig, target } from '../src/board/server.ts';
 import { column } from '../src/board/view.ts';
 
@@ -25,7 +25,7 @@ async function sample() {
 }
 function mailbox(dir: string, branch: string, extra: Partial<MailboxOptions> = {}) {
   const delivered: string[] = [];
-  const box = new Mailbox(dir, { branch, deliver: text => { delivered.push(text); }, has: () => false, ready: () => true, ...extra });
+  const box = new Mailbox(dir, { branch, deliver: text => { delivered.push(text); }, ready: () => true, ...extra });
   return { box, delivered };
 }
 const resolves = (dir: string) => events(dir).filter(e => e.type === 'resolve');
@@ -100,20 +100,6 @@ test('mailboxes in several real processes deliver one item exactly once', async 
   for (const child of children) child.send('exit');
   assert.equal(outputs.flat().length, 1, 'one delivery across all processes');
   assert.equal(readOutbox(dir)[0].claims.length, 1);
-});
-
-test('a session that died after claiming: the next one sends it again, unless its memory has it already', async () => {
-  for (const inMemory of [false, true]) {
-    const { dir } = await sample();
-    const item = await submit(dir, { kind: 'answer', request: 'r1', question: 'q1', answer: 'Delete it' });
-    appendJson(outboxFile(dir), { v: 1, at: new Date().toISOString(), type: 'claim', id: item.id, branch: 'b-dead', pid: deadPid(), machine: machineId() });
-    const next = mailbox(dir, 'b-next', { has: text => inMemory && text === item.message });
-    await next.box.check(); await next.box.check();
-    assert.equal(next.delivered.length, inMemory ? 0 : 1, inMemory ? 'found in memory: only claimed' : 'sent again');
-    const claims = readOutbox(dir)[0].claims;
-    assert.equal(claims.length, 2);
-    assert.equal(claims[1].found, inMemory ? true : undefined);
-  }
 });
 
 test('a claim from another computer stands: its PID can\'t be checked here', async () => {
@@ -225,7 +211,7 @@ test('the board starts once: a second session finds the first, and takes over wh
   const { dir } = await sample(), port = await freePort();
   mkdirSync(join(dir, 'board'), { recursive: true });
   writeFileSync(boardConfigFile(dir), JSON.stringify({ enabled: false, port }));
-  const options = { deliver: () => {}, has: () => false, ready: () => true, keep: 60_000 };
+  const options = { deliver: () => {}, ready: () => true, keep: 60_000 };
   const a = new BoardSession(dir, { ...options, branch: 'a' }).start(), b = new BoardSession(dir, { ...options, branch: 'b' }).start();
   try {
     const [ra, rb] = await Promise.all([a.command(''), b.command('')]);
@@ -285,5 +271,134 @@ test('the event stream sends the state, then again when an answer changes it', a
     await submit(dir, { kind: 'answer', request: 'r1', question: 'q1', answer: 'Keep it' });
     await until(() => states.at(-1)?.threads[0].questions[0].answer === 'Keep it');
     req.destroy();
+  } finally { await server.close(); }
+});
+
+// Review fixes (65c1b116): each of these failed before its fix.
+
+function mailboxProcess(dir: string, branch: string, grace = 0) {
+  const child = forkProcess(new URL('./fixtures/board-mailbox-ipc.ts', import.meta.url).pathname, [dir, branch, String(grace)], { execArgv: ['--import', 'tsx'], stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+  const next = () => new Promise<unknown>((done, fail) => { child.once('message', done); child.once('error', fail); });
+  const ready = next();
+  return {
+    child, ready,
+    check: async () => { const reply = next(); child.send('check'); return await reply as string[]; },
+    exit: () => new Promise<void>(done => { child.once('exit', () => done()); child.send('exit'); }),
+  };
+}
+
+test('a delivery stands after its session exits: a live session beside it never sends it again (real processes)', async () => {
+  const { dir } = await sample();
+  const a = mailboxProcess(dir, 'b-a'), c = mailboxProcess(dir, 'b-c');
+  await Promise.all([a.ready, c.ready]);
+  try {
+    await submit(dir, { kind: 'answer', request: 'r1', question: 'q1', answer: 'Delete it' }, { to: 'b-a', toPid: a.child.pid });
+    assert.equal((await a.check()).length, 1, 'A delivers it');
+    assert.equal((await c.check()).length, 0, 'C leaves it while A lives');
+    await a.exit();
+    for (let i = 0; i < 3; i++) assert.equal((await c.check()).length, 0, 'C does not send it again once A has exited');
+    const item = readOutbox(dir)[0];
+    assert.equal(item.claims.length, 1); assert.ok(item.delivered, 'the delivery is logged');
+  } finally { c.child.kill(); }
+});
+
+test('a claim that was never delivered (crash between claim and send) is taken over and sent', async () => {
+  const { dir } = await sample();
+  const item = await submit(dir, { kind: 'answer', request: 'r1', question: 'q1', answer: 'Delete it' });
+  appendJson(outboxFile(dir), { v: 1, at: new Date().toISOString(), type: 'claim', id: item.id, branch: 'b-dead', pid: deadPid(), machine: machineId() });
+  const next = mailbox(dir, 'b-next');
+  await next.box.check(); await next.box.check();
+  assert.equal(next.delivered.length, 1);
+  assert.ok(readOutbox(dir)[0].delivered);
+  const later = mailbox(dir, 'b-later'); await later.box.check();
+  assert.equal(later.delivered.length, 0, 'delivered once');
+});
+
+test('the same message text twice, with two request ids, is delivered twice', async () => {
+  const { dir } = await sample();
+  const memory: string[] = [];
+  const s = new Mailbox(dir, { branch: 'b1', ready: () => true, deliver: text => { memory.push(text); }, has: (text: string) => memory.includes(text) } as MailboxOptions);
+  await submit(dir, { kind: 'message', request: 'm1', thread: 't1', text: 'continue' }); await s.check();
+  await submit(dir, { kind: 'message', request: 'm2', thread: 't1', text: 'continue' }); await s.check();
+  assert.equal(memory.length, 2);
+  assert.deepEqual(readOutbox(dir).map(i => !!i.delivered), [true, true]);
+});
+
+test('the same request ids submitted from several processes at once are one item and one ledger write each', async () => {
+  const { dir } = await sample(), count = 40, start = Date.now() + 2500;
+  await Promise.all(Array.from({ length: 6 }, () => new Promise<void>((done, fail) => {
+    const child = forkProcess(new URL('./fixtures/board-submit.ts', import.meta.url).pathname, [dir, String(count), String(start)], { execArgv: ['--import', 'tsx'], stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+    child.on('error', fail); child.on('exit', code => code === 0 ? done() : fail(new Error(`submit exited ${code}`)));
+  })));
+  assert.equal(readOutbox(dir).length, count);
+  assert.equal(events(dir).filter(e => e.type === 'note').length, count);
+  // The same request id retried while its first submit is still writing: one write.
+  const { dir: dir2 } = await sample();
+  await Promise.all(Array.from({ length: 5 }, () => submit(dir2, { kind: 'message', request: 'once', thread: 't1', text: 'hi' })));
+  assert.equal(readOutbox(dir2).length, 1);
+  assert.equal(events(dir2).filter(e => e.type === 'note').length, 1);
+});
+
+test('a reused request id with a different body is refused', async () => {
+  const { dir } = await sample();
+  await submit(dir, { kind: 'message', request: 'm1', thread: 't1', text: 'one thing' });
+  await assert.rejects(submit(dir, { kind: 'message', request: 'm1', thread: 't1', text: 'another thing' }), (e: unknown) => e instanceof BoardError && e.status === 409);
+  await submit(dir, { kind: 'answer', request: 'r1', question: 'q1', answer: 'Keep it' });
+  await assert.rejects(submit(dir, { kind: 'answer', request: 'r1', question: 'q1', answer: 'Delete it' }), (e: unknown) => e instanceof BoardError && e.status === 409);
+  assert.equal((await submit(dir, { kind: 'answer', request: 'r1', question: 'q1', answer: 'Keep it' })).request, 'r1', 'the same body again is a retry');
+});
+
+test('the ledger refusing the resolve (answered meanwhile by another writer) voids the item', async () => {
+  const { dir, ledger } = await sample();
+  const before = ledger.state();
+  await ledger.apply({ type: 'resolve', question: 'q1', answer: 'agent says moot' }, 'agent');
+  // A ledger whose read is from before the agent's resolve: finish tries to resolve and the ledger refuses.
+  const stale = Object.assign(Object.create(Object.getPrototypeOf(ledger)), ledger, { state: () => before, thread: (id: string) => before.threads.find(t => t.id === id) }) as Ledger;
+  mkdirSync(join(dir, 'board'), { recursive: true });
+  appendJson(outboxFile(dir), { v: 1, at: new Date().toISOString(), type: 'answer', id: 'id-1', request: 'r1', thread: 't1', question: 'q1', answer: 'Delete it' });
+  await finishItem(dir, stale, readOutbox(dir)[0]);
+  assert.match(readOutbox(dir)[0].void ?? '', /already answered by the agent: agent says moot/);
+  assert.equal(resolves(dir).length, 1);
+});
+
+test('finished items are compacted away; open ones and recent request ids stay', async () => {
+  const { dir } = await sample();
+  const ledger = new Ledger(dir);
+  for (let i = 0; i < 30; i++) await submit(dir, { kind: 'message', request: `m${i}`, thread: 't1', text: `msg ${i}` });
+  const s = mailbox(dir, 'b1'); await s.box.check();
+  assert.equal(s.delivered.length, 30);
+  await submit(dir, { kind: 'answer', request: 'r-open', question: 'q1', answer: 'Keep it' });
+  const removed = await compact(dir, { keep: 5 });
+  assert.equal(removed, 25);
+  const items = readOutbox(dir);
+  assert.equal(items.length, 6);
+  assert.ok(items.some(i => i.request === 'r-open' && !i.delivered), 'the open item stays');
+  await s.box.check();
+  assert.equal(s.delivered.length, 31, 'and is still delivered');
+  assert.ok(ledger.state());
+});
+
+test('a board port taken by another program is reported, not saved as on, and not grabbed later', async () => {
+  const { dir } = await sample(), port = await freePort();
+  mkdirSync(join(dir, 'board'), { recursive: true });
+  writeFileSync(boardConfigFile(dir), JSON.stringify({ enabled: false, port }));
+  const squatter = createServer((_, res) => res.end('hi')); await new Promise<void>(r => squatter.listen(port, '127.0.0.1', r));
+  const s = new BoardSession(dir, { branch: 'a', deliver: () => {}, ready: () => true, keep: 60_000 }).start();
+  try {
+    await assert.rejects(s.command(''), /taken by another program/);
+    assert.equal(readBoardConfig(dir).enabled, false);
+    await new Promise(r => squatter.close(r));
+    await s.keep();
+    assert.equal(s.serving, undefined, 'the port freeing up later does not start the board');
+  } finally { await s.close(); squatter.close(); }
+});
+
+test('POSTs refuse a token in the query string', async () => {
+  const { dir } = await sample(), port = await freePort();
+  const server = await new BoardServer(dir, { port, sessions: async () => [] }).start();
+  try {
+    const res = await call(port, `/api/answer?token=${server.token}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ request: 'r1', question: 'q1', answer: 'Keep it' }) });
+    assert.equal(res.status, 403);
+    assert.equal(resolves(dir).length, 0);
   } finally { await server.close(); }
 });
