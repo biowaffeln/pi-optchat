@@ -20,6 +20,16 @@ async function sample() {
   return ledger;
 }
 
+test('an option whose label is a number: the label wins over the index', async () => {
+  const ledger = new Ledger(profile(), clock());
+  await ledger.apply({ type: 'create', title: 'Threads' });
+  await ledger.apply({ type: 'ask', thread: 't1', text: 'How many threads?', options: ['3', '5', '10'] });
+  const state = ledger.state();
+  assert.equal(findAnswer(state, 't1 3').answer, '3', 'the label 3, not option 3 (10)');
+  assert.equal(findAnswer(state, 't1 10').answer, '10');
+  assert.equal(findAnswer(state, 't1 2').answer, '5', 'no label 2, so option 2');
+});
+
 test('a thread with one open question takes the answer text after its id; an option number or label becomes the option', async () => {
   const ledger = await sample(), state = ledger.state();
   const plain = findAnswer(state, 't1 just delete it');
@@ -29,17 +39,18 @@ test('a thread with one open question takes the answer text after its id; an opt
   assert.equal(findAnswer(state, 't1 3').answer, '3', 'a number past the options is plain text');
   assert.equal(findAnswer(state, 't1 q1 1').answer, 'Delete it', 'the question id may still be given');
   assert.equal(findAnswer(state, 'q1 1').answer, 'Delete it', 'or the question id alone');
-  assert.throws(() => findAnswer(state, 't1'), /Give the answer after the id: \/optchat answer t1 <answer>/);
+  assert.throws(() => findAnswer(state, 't1'), /Give the answer after the id: \/optchat answer q1 <answer>/);
+  assert.equal(findAnswer(state, 'T1 Q1 1').answer, 'Delete it', 'ids in any case');
+  assert.equal(findAnswer(state, 'Q1 2').answer, 'Keep until launch');
   assert.throws(() => findAnswer(state, 't1   '), /Give the answer/);
 });
 
-test('a thread with several open questions needs the question id or its number on the thread', async () => {
+test('a thread with several open questions needs the question id; a leading number is never taken for one', async () => {
   const ledger = await sample(), state = ledger.state();
-  assert.throws(() => findAnswer(state, 't2 MIT'), /t2 has 2 open questions \(q2: MIT or GPL\?; q3: Add a CLA\?\)\. Name one: \/optchat answer t2 q2 <answer>, or \/optchat answer t2 1 <answer>/);
+  assert.throws(() => findAnswer(state, 't2 MIT'), /t2 has 2 open questions \(q2: MIT or GPL\?; q3: Add a CLA\?\)\. Name one: \/optchat answer q2 <answer>/);
+  assert.throws(() => findAnswer(state, 't2 2 weeks'), /t2 has 2 open questions/, '"2 weeks" is an answer, not question 2');
   assert.equal(findAnswer(state, 't2 q3 no').question.id, 'q3');
-  assert.equal(findAnswer(state, 't2 1 MIT').question.id, 'q2');
-  assert.equal(findAnswer(state, 't2 2 no CLA').answer, 'no CLA');
-  assert.throws(() => findAnswer(state, 't2 3 x'), /t2 has no open question 3; it has 2/);
+  assert.equal(findAnswer(state, 't2 q3 2 weeks').answer, '2 weeks');
   assert.throws(() => findAnswer(state, 't2 q1 x'), /q1 is not on t2: it is on t1/);
 });
 
@@ -48,8 +59,8 @@ test('several threads: the open questions are listed waiting on the user first, 
   assert.deepEqual(pendingQuestions(state).map(p => p.question.id), ['q2', 'q3', 'q1'], 't2 needs the user, so its questions come first');
   const list = answerList(state, now);
   assert.match(list, /^Open questions \(3\):/);
-  assert.match(list, /q1 · t1 Live rebuild and swap · waiting 13h\n {2}Delete Live-old-v5\? \[1 Delete it \/ 2 Keep until launch\] \(rec: Delete it\)\n {2}\/optchat answer t1 <answer>/);
-  assert.match(list, /q2 · t2 Licence · waiting 13h\n {2}MIT or GPL\?\n {2}\/optchat answer t2 q2 <answer>/);
+  assert.match(list, /q1 · t1 Live rebuild and swap · waiting 13h\n {2}Delete Live-old-v5\? \[1 Delete it \/ 2 Keep until launch\] \(rec: Delete it\)\n {2}\/optchat answer q1 <answer>/);
+  assert.match(list, /q2 · t2 Licence · waiting 13h\n {2}MIT or GPL\?\n {2}\/optchat answer q2 <answer>/);
   assert.equal(answerList(new Ledger(profile()).state(), now), 'No open questions in the ledger.');
   assert.equal(waited('2026-12-09T23:59:30Z', now), 'under a minute');
   assert.equal(waited('2026-12-09T23:15:00Z', now), '45m');
@@ -73,6 +84,8 @@ test('an answered question says so, with who answered and what; a thread without
   assert.throws(() => findAnswer(state, 'q1 keep'), /q1 was already answered by you: Delete it/);
   await ledger.apply({ type: 'resolve', question: 'q2', answer: 'MIT' }, 'agent');
   assert.throws(() => findAnswer(ledger.state(), 't2 q2 GPL'), /q2 was already answered by the agent: MIT/);
+  await ledger.apply({ type: 'resolve', question: 'q3', answer: 'no' }, 'optchat');
+  assert.throws(() => findAnswer(ledger.state(), 'q3 yes'), /q3 was already answered by OptChat: no/);
   await assert.rejects(ledger.apply({ type: 'resolve', question: 'q1', answer: 'again' }, 'user'), /already answered/);
 });
 
@@ -86,6 +99,8 @@ test('a done thread: no open question is an error; an open one left on it (anoth
   const state = fold([{ ...base, type: 'create', title: 'Odd', status: 'running' }, { ...base, type: 'ask', question: 'q1', text: 'Still?' }, { ...base, type: 'close' }]);
   const found = findAnswer(state, 't1 yes');
   assert.equal(found.question.id, 'q1');
+  assert.deepEqual(pendingQuestions(state).map(p => p.question.id), ['q1'], 'a done thread\'s open question is still listed');
+  assert.match(answerList(state, now), /q1 · t1 Odd/);
   assert.match(answerMessage(found.thread, found.question, found.answer), /thread t1 \(done\)/);
 });
 
@@ -121,9 +136,9 @@ test('the delivered message names the thread, quotes the question and says it is
 test('open questions show how to answer them in the status block and /optchat ledger, within the cap', async () => {
   const ledger = await sample(), state = ledger.state();
   const block = ledgerBlock(state)!;
-  assert.match(block, /open q1: Delete Live-old-v5\?.*\(rec: Delete it\) · \/optchat answer t1$/m);
-  assert.match(block, /open q2: MIT or GPL\? · \/optchat answer t2 q2$/m);
-  assert.match(ledgerReport(state), /open q3: Add a CLA\? · \/optchat answer t2 q3$/m);
+  assert.match(block, /open q1: Delete Live-old-v5\?.*\(rec: Delete it\) · \/optchat answer q1$/m);
+  assert.match(block, /open q2: MIT or GPL\? · \/optchat answer q2$/m);
+  assert.match(ledgerReport(state), /open q3: Add a CLA\? · \/optchat answer q3$/m);
   for (let i = 0; i < 40; i++) {
     await ledger.apply({ type: 'create', title: `thread ${i} ${'x'.repeat(100)}` });
     await ledger.apply({ type: 'ask', thread: `t${i + 3}`, text: 'y'.repeat(150), recommendation: 'z'.repeat(100) });
@@ -140,7 +155,7 @@ test('the tool\'s resolve of a question the user already answered is harmless: i
   assert.match(again.content[0].text, /^q1 was already answered by the user \(\/optchat answer\): Delete it\. Nothing changed\./);
   assert.equal(ledger.state().events, events);
   await ledger.apply({ type: 'resolve', question: 'q2', answer: 'MIT' }, 'agent');
-  assert.match((await tool.execute('c', { action: 'resolve', question: 'q2', answer: 'GPL' })).content[0].text, /^q2 was already answered by the agent: MIT\. Nothing changed\./);
+  await assert.rejects(tool.execute('c', { action: 'resolve', question: 'q2', answer: 'GPL' }), /q2 was already answered by the agent: MIT$/, 'only the user\'s answer makes a second resolve harmless');
   await assert.rejects(tool.execute('c', { action: 'resolve', question: 'q9', answer: 'x' }), /No question q9/);
 });
 

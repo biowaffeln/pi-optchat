@@ -17,7 +17,8 @@ import { registerNoteRenderer, registerReportRenderer, type NoteDetails, type Re
 import { memoryTools, result, searchTool } from './tools.ts';
 import { askPeer, livePeers, logNotes, notePeer, noteReceipt, notesText, peekNotes, peersText, publishTurn, publishView, turnLines, type Note } from './peers.ts';
 import { Children, loadedBuiltins, MAIN_TASKS, modelsTool, refreshContextFiles } from './agents.ts';
-import { answerChoice, answerList, answerMessage, findAnswer, Ledger, ledgerBlock, ledgerReport, ledgerTool, pendingLine, pendingQuestions, recordRun, type Pending } from './ledger.ts';
+import { answerChoice, answerList, answerMessage, findAnswer, Ledger, ledgerBlock, ledgerReport, ledgerTool, pendingLine, pendingQuestions, recordRun, seenRun, type Pending } from './ledger.ts';
+import { machineId } from './machine.ts';
 import { isActiveRun, type RunInfo } from './runs.ts';
 import { exportBrowser } from './browser.ts';
 import { Inbox } from './inbox.ts';
@@ -87,6 +88,8 @@ export default function optchat(pi: ExtensionAPI) {
   const heldReports: Report[] = [];
   let idle = () => true;
   const receipts = new Map<AgentMessage, string>();
+  /** /optchat answer messages sent but not yet taken by the agent, by text; recorded in the ledger when they arrive. */
+  const answers = new Map<string, { question: string; thread: string; answer: string; arrived: () => void }>();
   let checkpoints = Promise.resolve();
   let importing = false;
   let stopping = false;
@@ -522,6 +525,20 @@ export default function optchat(pi: ExtensionAPI) {
     } catch (error) { ctx.ui.notify(`OptChat could not read notes from other sessions: ${errorText(error)}`, 'warning'); }
   };
   const DUPLICATE_REPORT = '(duplicate report, already delivered)';
+  // An /optchat answer is recorded when the agent takes it, so the ledger never says resolved for an answer it never saw.
+  pi.on('message_end', async (event, ctx) => {
+    const a = active, message = event.message;
+    if (!a || message.role !== 'user') return;
+    const text = textContent(message.content), pending = answers.get(text);
+    if (!pending) return;
+    answers.delete(text);
+    try {
+      await a.ledger.apply({ type: 'resolve', question: pending.question, answer: pending.answer }, 'user');
+      ctx.ui.notify(`Recorded your answer to ${pending.question} on ${pending.thread}; the agent has it.`, 'info');
+    } catch (error) {
+      ctx.ui.notify(`The agent has your answer to ${pending.question}, but the ledger could not record it: ${errorText(error)}`, 'warning');
+    } finally { pending.arrived(); }
+  });
   pi.on('message_end', async (event, ctx) => {
     if (!active || !runStarted) return;
     const bounded = boundedMessage(event.message);
@@ -861,6 +878,9 @@ export default function optchat(pi: ExtensionAPI) {
    * names the thread and quotes the question, starting a turn (or steering into the running one, as typed input does). */
   const answer = async (args: string, ctx: ExtensionCommandContext) => {
     const a = required();
+    // Checked before anything is recorded: the input handler would swallow the answer, leaving it resolved but never delivered.
+    if (undoing) throw new Error('/undo is still taking back your last message. Try again in a moment; nothing was recorded.');
+    if (importing || pendingImport(a.dir)) throw new Error('This profile has an import in progress, so the agent can\'t take an answer now. Resume or discard it with /optchat import first; nothing was recorded.');
     let chosen: Pending & { answer: string };
     if (args) chosen = findAnswer(a.ledger.state(), args);
     else {
@@ -875,19 +895,48 @@ export default function optchat(pi: ExtensionAPI) {
         picked = pending[labels.indexOf(label)];
       }
       const { thread, question: q } = picked, title = `${thread.id} · ${q.id}: ${q.text.replace(/\s+/g, ' ')}`;
-      let text: string | undefined;
+      // A picked option is recorded as itself; only typed text is matched against the options.
+      let option: string | undefined, text: string | undefined;
       if (q.options?.length) {
         const other = 'Another answer…', labels = q.options.map((o, i) => `${i + 1}. ${o}${o === q.recommendation ? ' (recommended)' : ''}`);
         const label = await ctx.ui.select(`${title}${q.recommendation ? ` (rec: ${q.recommendation})` : ''}`, [...labels, other]);
         if (label === undefined) return;
-        text = label === other ? await ctx.ui.input(title, q.recommendation) : q.options[labels.indexOf(label)];
+        if (label === other) text = await ctx.ui.input(title, q.recommendation); else option = q.options[labels.indexOf(label)];
       } else text = await ctx.ui.input(title, q.recommendation ? `rec: ${q.recommendation}` : 'Your answer');
-      if (!text?.trim()) return;
-      chosen = { thread, question: q, answer: answerChoice(q, text) };
+      const answer = option ?? (text?.trim() ? answerChoice(q, text) : undefined);
+      if (answer === undefined) return;
+      chosen = { thread, question: q, answer };
     }
-    const thread = await a.ledger.apply({ type: 'resolve', question: chosen.question.id, answer: chosen.answer }, 'user');
-    pi.sendUserMessage(answerMessage(thread, chosen.question, chosen.answer), { deliverAs: 'steer', expandPromptTemplates: false });
-    ctx.ui.notify(`Recorded your answer to ${chosen.question.id} on ${thread.id}; the agent has it${ctx.isIdle() ? '' : ' at its next step'}.`, 'info');
+    const { thread, question: q } = chosen, text = answerMessage(thread, q, chosen.answer);
+    if (answers.has(text)) throw new Error(`That answer to ${q.id} is already on its way to the agent; it is recorded when the agent takes it.`);
+    // Journaled like typed input, so a crash before the agent takes it still leaves it in memory. Mid-turn it is queued input:
+    // Esc hands it back to the editor and the journal lets go of it, as with anything typed.
+    const busy = !ctx.isIdle(), journal = a.inbox.record(text, busy);
+    let arrived = false;
+    const arrival = new Promise<void>(resolve => answers.set(text, { question: q.id, thread: thread.id, answer: chosen.answer, arrived: () => { arrived = true; resolve(); } }));
+    // Steer, as typed input mid-turn is: the agent gets it at its next step, not after the whole turn. Idle, it starts a turn.
+    pi.sendUserMessage(text, { deliverAs: 'steer', expandPromptTemplates: false });
+    const elsewhere = thread.runs.map(r => seenRun(r)).filter(r => (r.state === 'running' || r.state === 'paused') && (r.pid !== process.pid || (r.machine ?? machineId()) !== machineId()));
+    if (elsewhere.length) ctx.ui.notify(`${thread.id}'s agent${elsewhere.length === 1 ? '' : 's'} ${elsewhere.map(r => r.id).join(', ')} run${elsewhere.length === 1 ? 's' : ''} in another session${elsewhere[0].pid ? ` (PID ${elsewhere[0].pid})` : ''}, which this session's agent can't message. Pass the answer on there too.`, 'warning');
+    if (busy) { ctx.ui.notify(`Sent your answer to ${q.id} on ${thread.id} into the running turn. It is recorded in the ledger when the agent takes it, at its next step.`, 'info'); return; }
+    // Idle: Pi starts a turn with it. Wait for the agent to take it, or for Pi to give up on it (a failed login, another
+    // extension taking the input): then nothing was recorded, and the user hears that instead of a false "the agent has it".
+    let idleSince = Date.now();
+    while (!arrived) {
+      await Promise.race([arrival, new Promise(r => setTimeout(r, 50))]);
+      if (!ctx.isIdle()) idleSince = Date.now();
+      else if (Date.now() - idleSince > 2000 && !arrived) {
+        try { a.inbox.acknowledge(journal); } catch { /* recovered later as an input: harmless */ }
+        ctx.ui.notify(`Your answer to ${q.id} on ${thread.id} did not reach the agent (Pi may have shown why). Nothing was recorded: ${q.id} is still open. Try again, or answer in chat.`, 'error');
+        return;
+      }
+    }
+    // Print and JSON modes close Pi once the command returns: let the turn finish first.
+    if (ctx.mode !== 'tui' && ctx.mode !== 'rpc') {
+      await ctx.waitForIdle();
+      while (!ctx.isIdle() || runStarted) await new Promise(r => setTimeout(r, 50));
+      await checkpoints;
+    }
   };
   /** Takes back the user's last message and the reply to it (src/undo.ts), and puts the message back in the editor. */
   const undo = async (ctx: ExtensionCommandContext) => {
