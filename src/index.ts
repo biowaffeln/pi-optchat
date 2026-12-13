@@ -17,7 +17,7 @@ import { registerNoteRenderer, registerReportRenderer, type NoteDetails, type Re
 import { memoryTools, result, searchTool } from './tools.ts';
 import { askPeer, livePeers, logNotes, notePeer, noteReceipt, notesText, peekNotes, peersText, publishTurn, publishView, turnLines, type Note } from './peers.ts';
 import { Children, loadedBuiltins, MAIN_TASKS, modelsTool, refreshContextFiles } from './agents.ts';
-import { answerChoice, answerList, answerMessage, findAnswer, Ledger, ledgerBlock, ledgerReport, ledgerTool, pendingLine, pendingQuestions, recordRun, seenRun, type Pending } from './ledger.ts';
+import { AlreadyAnswered, answerChoice, answerList, answerMessage, answeredBy, findAnswer, Ledger, recoverAnswers, ledgerBlock, ledgerReport, ledgerTool, pendingLine, pendingQuestions, recordRun, seenRun, type Pending } from './ledger.ts';
 import { machineId } from './machine.ts';
 import { isActiveRun, type RunInfo } from './runs.ts';
 import { exportBrowser } from './browser.ts';
@@ -88,7 +88,13 @@ export default function optchat(pi: ExtensionAPI) {
   let idle = () => true;
   const receipts = new Map<AgentMessage, string>();
   /** /optchat answer messages sent but not yet taken by the agent, by text; recorded in the ledger when they arrive. */
-  const answers = new Map<string, { question: string; thread: string; answer: string; arrived: () => void }>();
+  /** /optchat answer messages sent but not yet taken by the agent, by question id. `lost`: Pi dropped it, so a retry replaces it;
+   * `waiting`: the command still waits for it (the settle sweep leaves those alone); `started`: a turn began with it. */
+  const answers = new Map<string, { question: string; thread: string; answer: string; text: string; journal: string; lost: boolean; waiting: boolean; started: boolean; arrived: () => void }>();
+  /** Texts of lost answers a retry replaced with a different one: if one arrives after all, the agent is told to ignore it. */
+  const superseded = new Map<string, { question: string; journal: string }>();
+  const answerFor = (text: string) => { for (const entry of answers.values()) if (entry.text === text) return entry; };
+  const withText = <M extends { content: unknown }>(message: M, text: string): M => ({ ...message, content: [{ type: 'text', text }] });
   let checkpoints = Promise.resolve();
   let importing = false;
   let stopping = false;
@@ -223,7 +229,10 @@ export default function optchat(pi: ExtensionAPI) {
       // The runs close() stopped or cut off are recorded on their threads before Pi may exit.
       await old.children.close(); await old.ledger.settle(); flush();
       if (!pendingImport(old.dir)) {
-        old.inbox.recover(old.memory);
+        const inputs: string[] = [];
+        old.inbox.recover(old.memory, text => inputs.push(text));
+        // An /optchat answer still queued says it is recorded: make it so, if its question is still open.
+        await recoverAnswers(old.ledger, inputs);
         // Reports this session never got to deliver go into its memory as they are, so the trunk has them: the next session
         // is another branch, with its own journal, and would never deliver them.
         const logged = new Set(old.memory.root.map(e => e.receipt));
@@ -241,7 +250,7 @@ export default function optchat(pi: ExtensionAPI) {
       if (!pendingImport(old.dir)) await closeBranch(old);
     } finally {
       await old.memory.close(); await old.branch.release(); active = undefined;
-      run = []; previous = []; logged = 0; keep = 0; view = undefined; runStarted = false; receipts.clear(); noteMessages.clear(); offered = undefined; prompt = ''; idle = () => true;
+      run = []; previous = []; logged = 0; keep = 0; view = undefined; runStarted = false; receipts.clear(); noteMessages.clear(); answers.clear(); superseded.clear(); offered = undefined; prompt = ''; idle = () => true;
       untitle?.(); untitle = undefined; title.clear(); working = false;
     }
   };
@@ -358,9 +367,11 @@ export default function optchat(pi: ExtensionAPI) {
       const memory = await openBranchMemory(dir, started.dir, started.info, compress, warning => ctx.ui.notify(warning, 'error'), undefined, config.jobs);
       openingMemory = memory;
       const inbox = new Inbox(started.dir);
-      const recoveredInputs = pendingImport(dir) ? 0 : inbox.recover(memory);
+      const inputs: string[] = [];
+      const recoveredInputs = pendingImport(dir) ? 0 : inbox.recover(memory, text => inputs.push(text));
       if (recoveredInputs) ctx.ui.notify(`Recovered ${recoveredInputs} unanswered inputs into ${name}'s memory. Ask to continue them when ready.`, 'info');
       const ledger = new Ledger(dir);
+      await recoverAnswers(ledger, inputs, warning => ctx.ui.notify(warning, 'warning'));
       // Runs spawned on a ledger thread are recorded there as they start, pause and end; a failed write only warns.
       const onRun = (info: RunInfo) => recordRun(ledger, info, text => ctx.ui.notify(text, 'warning'));
       const children = new Children(memory, ctx.modelRegistry, () => config.subagent, () => `${instructions(dir)}\n\n${IMPORT_GUIDANCE}`,
@@ -518,18 +529,32 @@ export default function optchat(pi: ExtensionAPI) {
   };
   const DUPLICATE_REPORT = '(duplicate report, already delivered)';
   // An /optchat answer is recorded when the agent takes it, so the ledger never says resolved for an answer it never saw.
+  // Registered before the handler that logs messages, so what it rewrites is what memory keeps. A rewritten message no longer
+  // matches its journal entry, so that entry is let go here, and the logging handler journals the new text.
+  pi.on('before_agent_start', event => { const entry = answerFor(event.prompt); if (entry) entry.started = true; });
   pi.on('message_end', async (event, ctx) => {
     const a = active, message = event.message;
     if (!a || message.role !== 'user') return;
-    const text = textContent(message.content), pending = answers.get(text);
-    if (!pending) return;
-    answers.delete(text);
+    const text = textContent(message.content), letGo = (journal: string) => { try { a.inbox.acknowledge(journal); } catch { /* recovered as input at worst */ } };
+    const old = superseded.get(text);
+    if (old) {
+      superseded.delete(text); letGo(old.journal);
+      return { message: withText(message, `${text}\n(Superseded: a later /optchat answer to ${old.question} replaces this one. Ignore it.)`) };
+    }
+    const entry = answerFor(text);
+    if (!entry) return;
+    answers.delete(entry.question);
     try {
-      await a.ledger.apply({ type: 'resolve', question: pending.question, answer: pending.answer }, 'user');
-      ctx.ui.notify(`Recorded your answer to ${pending.question} on ${pending.thread}; the agent has it.`, 'info');
+      await a.ledger.apply({ type: 'resolve', question: entry.question, answer: entry.answer }, 'user');
+      ctx.ui.notify(`Recorded your answer to ${entry.question} on ${entry.thread}${entry.lost ? ': it reached the agent after all' : '; the agent has it'}.`, 'info');
     } catch (error) {
-      ctx.ui.notify(`The agent has your answer to ${pending.question}, but the ledger could not record it: ${errorText(error)}`, 'warning');
-    } finally { pending.arrived(); }
+      if (!(error instanceof AlreadyAnswered)) { ctx.ui.notify(`The agent has your answer to ${entry.question}, but the ledger could not record it: ${errorText(error)}`, 'warning'); return; }
+      // Someone answered first (another session, the board, the agent): the ledger keeps that answer, and both sides hear so.
+      const q = error.question;
+      ctx.ui.notify(`The agent got your answer to ${q.id}, but ${q.id} had already been answered by ${answeredBy(q, 'user')} (${q.answer}), and the ledger keeps that one. Tell the agent in chat if yours should count.`, 'warning');
+      letGo(entry.journal);
+      return { message: withText(message, text.replace(/\n\(Recorded in the ledger[^\n]*\)$/, `\n(Not recorded: ${q.id} had already been answered by ${answeredBy(q, 'agent')}: ${q.answer}. That answer stands in the ledger; ask the user which one counts.)`)) };
+    } finally { entry.arrived(); }
   });
   pi.on('message_end', async (event, ctx) => {
     if (!active || !runStarted) return;
@@ -641,6 +666,13 @@ export default function optchat(pi: ExtensionAPI) {
     try { flush(); active?.inbox.dropReturned(); } catch (error) { fault = errorText(error); ctx.ui.notify(fault, 'error'); }
     // A report steered into this run that never reached it (Esc or a dequeue cleared Pi's queue) is sent again, now as its own turn.
     if (active && !fault && !stopping) for (const r of reports) if (r.steered && !r.batch) sendReport(r);
+    // An /optchat answer steered into this run that never arrived was taken out of Pi's queue (Esc): its question is still open.
+    for (const entry of [...answers.values()]) {
+      if (entry.waiting) continue;
+      answers.delete(entry.question);
+      if (!entry.lost) ctx.ui.notify(`Your answer to ${entry.question} on ${entry.thread} never reached the agent (it left the queue, as with Esc), so ${entry.question} is still open. Run /optchat answer again to send it.`, 'warning');
+    }
+    superseded.clear();
     if (runStarted) pi.appendEntry(RUN_BOUNDARY, { state: 'end' });
     runStarted = false; status(ctx);
     working = false; showTitle(ctx);
@@ -772,7 +804,8 @@ export default function optchat(pi: ExtensionAPI) {
           const plan = await chooseImport(ctx, a.name, a.memory, `${a.config.compactor.provider}/${a.config.compactor.model} (${a.config.compactor.thinking})`, signal);
           if (!plan) return;
           signal.throwIfAborted();
-          flush(); a.inbox.recover(a.memory); await checkpoints; await a.memory.close(); closed = true;
+          flush(); const inputs: string[] = []; a.inbox.recover(a.memory, text => inputs.push(text));
+          await recoverAnswers(a.ledger, inputs, warning => ctx.ui.notify(warning, 'warning')); await checkpoints; await a.memory.close(); closed = true;
           await closeBranch(a);
           signal.throwIfAborted();
           // The import builds on the trunk, which now has everything this session said.
@@ -893,26 +926,34 @@ export default function optchat(pi: ExtensionAPI) {
       chosen = { thread, question: q, answer };
     }
     const { thread, question: q } = chosen, text = answerMessage(thread, q, chosen.answer);
-    if (answers.has(text)) throw new Error(`That answer to ${q.id} is already on its way to the agent; it is recorded when the agent takes it.`);
-    // Journaled like typed input, so a crash before the agent takes it still leaves it in memory. Mid-turn it is queued input:
-    // Esc hands it back to the editor and the journal lets go of it, as with anything typed.
+    const prior = answers.get(q.id);
+    if (prior && !prior.lost) throw new Error(`Your answer to ${q.id} (${prior.answer}) is already on its way to the agent; it is recorded when the agent takes it. To change it, tell the agent in chat once it has it.`);
+    if (prior) { answers.delete(q.id); if (prior.text !== text) superseded.set(prior.text, { question: q.id, journal: prior.journal }); }
+    // Journaled like typed input, so a crash or quit before the agent takes it still leaves it in memory (and recovery resolves
+    // the question with it). Mid-turn it is queued input: Esc hands it back to the editor and the journal lets go of it.
     const busy = !ctx.isIdle(), journal = a.inbox.record(text, busy);
-    let arrived = false;
-    const arrival = new Promise<void>(resolve => answers.set(text, { question: q.id, thread: thread.id, answer: chosen.answer, arrived: () => { arrived = true; resolve(); } }));
+    let arrived = false, done!: () => void;
+    const arrival = new Promise<void>(resolve => { done = resolve; });
+    const entry = { question: q.id, thread: thread.id, answer: chosen.answer, text, journal, lost: false, waiting: !busy, started: false, arrived: () => { arrived = true; done(); } };
+    answers.set(q.id, entry);
     // Steer, as typed input mid-turn is: the agent gets it at its next step, not after the whole turn. Idle, it starts a turn.
     pi.sendUserMessage(text, { deliverAs: 'steer', expandPromptTemplates: false });
-    const elsewhere = thread.runs.map(r => seenRun(r)).filter(r => (r.state === 'running' || r.state === 'paused') && (r.pid !== process.pid || (r.machine ?? machineId()) !== machineId()));
-    if (elsewhere.length) ctx.ui.notify(`${thread.id}'s agent${elsewhere.length === 1 ? '' : 's'} ${elsewhere.map(r => r.id).join(', ')} run${elsewhere.length === 1 ? 's' : ''} in another session${elsewhere[0].pid ? ` (PID ${elsewhere[0].pid})` : ''}, which this session's agent can't message. Pass the answer on there too.`, 'warning');
+    // Only a run with a live process of its own can be in another session; one recorded without a PID says nothing either way.
+    const elsewhere = thread.runs.map(r => seenRun(r)).filter(r => (r.state === 'running' || r.state === 'paused') && r.pid !== undefined
+      && (r.pid !== process.pid || (r.machine ?? machineId()) !== machineId()));
+    if (elsewhere.length) ctx.ui.notify(`${thread.id}'s agent${elsewhere.length === 1 ? '' : 's'} ${elsewhere.map(r => r.id).join(', ')} run${elsewhere.length === 1 ? 's' : ''} in another session (PID ${elsewhere[0].pid}), which this session's agent can't message. Pass the answer on there too.`, 'warning');
     if (busy) { ctx.ui.notify(`Sent your answer to ${q.id} on ${thread.id} into the running turn. It is recorded in the ledger when the agent takes it, at its next step.`, 'info'); return; }
-    // Idle: Pi starts a turn with it. Wait for the agent to take it, or for Pi to give up on it (a failed login, another
-    // extension taking the input): then nothing was recorded, and the user hears that instead of a false "the agent has it".
+    // Idle: Pi starts a turn with it. Wait for the agent to take it. Pi stays "idle" through its preflight, so a turn that has
+    // not begun after a short while was dropped (a failed login, another extension taking the input); one that began (our
+    // before_agent_start saw it) gets much longer, for slow extensions. Either way a late arrival is still recorded.
     let idleSince = Date.now();
     while (!arrived) {
       await Promise.race([arrival, new Promise(r => setTimeout(r, 50))]);
       if (!ctx.isIdle()) idleSince = Date.now();
-      else if (Date.now() - idleSince > 2000 && !arrived) {
+      else if (!arrived && Date.now() - idleSince > (entry.started ? 30_000 : 2000)) {
+        entry.lost = true; entry.waiting = false;
         try { a.inbox.acknowledge(journal); } catch { /* recovered later as an input: harmless */ }
-        ctx.ui.notify(`Your answer to ${q.id} on ${thread.id} did not reach the agent (Pi may have shown why). Nothing was recorded: ${q.id} is still open. Try again, or answer in chat.`, 'error');
+        ctx.ui.notify(`Your answer to ${q.id} on ${thread.id} has not reached the agent (Pi may have shown why), so ${q.id} is still open. Run the command again to send it; if it arrives after all, it is recorded then.`, 'error');
         return;
       }
     }

@@ -48,10 +48,12 @@ export class Inbox {
   acknowledge(id: string) {
     this.items = this.items.filter(i => i.id !== id); this.claimed.delete(id); this.save();
   }
-  recover(memory: Memory) {
+  /** Logs what never reached memory and empties the journal. `seen` gets every journaled text, logged before or not. */
+  recover(memory: Memory, seen?: (text: string) => void) {
     let count = 0;
     const receipts = new Set(memory.root.map(e => e.receipt));
     for (const item of this.items) {
+      seen?.(item.text);
       if (!receipts.has(item.id)) { memory.append('user', item.text, item.date, item.id); count++; }
     }
     this.items = []; this.claimed.clear(); this.queued.clear(); this.save(); return count;

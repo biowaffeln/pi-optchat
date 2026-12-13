@@ -72,7 +72,7 @@ async function headless(mode: 'print' | 'rpc' | 'tui', options: { flag?: string;
   };
   const bindings = () => manager.getEntries().flatMap(e => e.type === 'custom' && e.customType === 'optchat.profile' ? [e.data] : []);
   const close = async () => { await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); session.dispose(); };
-  return { ask, bindings, close, errors, notes, sent };
+  return { ask, bindings, close, errors, notes, sent, session };
 }
 
 test('a headless run without a binding or --optchat-profile is plain Pi: it answers, and no profile is picked or created', async () => {
@@ -220,7 +220,7 @@ test('/optchat answer that never reaches the agent records nothing and says so; 
   try {
     await pi.ask('/optchat answer t1 keep it');
     assert.equal(question('answers-lost').answered, undefined, 'no resolve without delivery');
-    assert.match(pi.notes.at(-1) ?? '', /did not reach the agent.*q1 is still open/);
+    assert.match(pi.notes.at(-1) ?? '', /has not reached the agent.*q1 is still open/);
     assert.doesNotMatch(pi.notes.join('\n'), /the agent has it/);
   } finally { await pi.close(); }
   const dir = profilePath('answers-lost');
@@ -296,4 +296,139 @@ test('/optchat answer in the TUI: the picked option is recorded as itself, and a
     assert.deepEqual(picks.slice(pick), [['1. A', '2. a', 'Another answer…']]);
     assert.equal(third().answer, 'a');
   } finally { await pi.close(); }
+});
+
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+const until = async (f: () => boolean, ms = 8000) => { const d = Date.now() + ms; while (!f() && Date.now() < d) await sleep(20); return f(); };
+/** A model whose first call waits for `release`, so commands run mid-turn; `tool` makes that call a tool call, so a steer lands in the next one. */
+const gated = (tool: boolean) => {
+  let release!: () => void;
+  const gate = new Promise<void>(r => { release = r; });
+  const reply = async (call: number): Promise<Content> => {
+    if (call === 1) { await gate; return tool ? [{ type: 'toolCall', id: 'c1', name: 'peers', arguments: {} }] : [{ type: 'text', text: 'first' }]; }
+    return [{ type: 'text', text: `reply ${call}` }];
+  };
+  return { reply, release: () => release() };
+};
+
+test('/optchat answer dropped before the turn starts (a failed login) can be retried at once, and the notice never says nothing was recorded', async () => {
+  await answerProfile('answers-retry');
+  const pi = await headless('print', { flag: 'answers-retry' });
+  try {
+    const runtime = (pi.session as unknown as { _modelRuntime: Record<string, unknown> })._modelRuntime;
+    runtime.hasConfiguredAuth = () => false; runtime.checkAuth = async () => undefined;
+    await pi.ask('/optchat answer q1 keep it');
+    assert.equal(question('answers-retry').answered, undefined);
+    assert.match(pi.notes.at(-1) ?? '', /has not reached the agent.*q1 is still open.*again/s);
+    assert.doesNotMatch(pi.notes.join('\n'), /Nothing was recorded/);
+    delete runtime.hasConfiguredAuth; delete runtime.checkAuth;
+    await pi.ask('/optchat answer q1 keep it');
+    assert.equal(question('answers-retry').answer, 'Keep it', 'the retry is not refused as "already on its way"');
+  } finally { await pi.close(); }
+});
+
+test('/optchat answer with a slow start (another extension\'s before_agent_start) waits for it instead of calling it lost', async () => {
+  await answerProfile('answers-slow');
+  const later: ExtensionFactory = pi => { pi.on('before_agent_start', async () => { await sleep(2600); }); };
+  const pi = await headless('print', { flag: 'answers-slow', later });
+  try {
+    await pi.ask('/optchat answer q1 1');
+    assert.equal(question('answers-slow').answer, 'Delete it');
+    assert.doesNotMatch(pi.notes.join('\n'), /not reached|did not reach/);
+    assert.match(pi.notes.at(-1) ?? '', /Recorded your answer to q1/);
+  } finally { await pi.close(); }
+});
+
+test('/optchat answer mid-turn: a second answer to the same question is refused while the first is on its way', async () => {
+  await answerProfile('answers-twice');
+  const { reply, release } = gated(true);
+  const pi = await headless('rpc', { flag: 'answers-twice', reply });
+  try {
+    const going = pi.ask('go'); await until(() => pi.sent.length >= 1);
+    await pi.ask('/optchat answer q1 1');
+    await pi.ask('/optchat answer q1 2');
+    assert.match(pi.notes.at(-1) ?? '', /already on its way/);
+    release(); await going; await sleep(200);
+    assert.equal((pi.sent[1].match(/\[ledger answer\] My answer to q1/g) ?? []).length, 1, 'the agent gets one answer');
+    assert.equal(question('answers-twice').answer, 'Delete it');
+  } finally { await pi.close(); }
+});
+
+test('/optchat answer taken out of the queue (Esc) is reported lost when the turn ends, and can be sent again', async () => {
+  await answerProfile('answers-esc');
+  const { reply, release } = gated(false);
+  const pi = await headless('rpc', { flag: 'answers-esc', reply });
+  try {
+    const going = pi.ask('go'); await until(() => pi.sent.length >= 1);
+    await pi.ask('/optchat answer q1 1');
+    pi.session.clearQueue();
+    release(); await going;
+    assert.ok(await until(() => /never reached the agent.*q1 is still open/s.test(pi.notes.at(-1) ?? '')), `told: ${pi.notes.at(-1)}`);
+    await pi.ask('/optchat answer q1 1');
+    assert.ok(await until(() => question('answers-esc').answer === 'Delete it'));
+  } finally { await pi.close(); }
+});
+
+test('/optchat answer that another writer beats: the ledger keeps the first answer, and the agent and the user are told', async () => {
+  await answerProfile('answers-beaten');
+  const { reply, release } = gated(true);
+  const pi = await headless('rpc', { flag: 'answers-beaten', reply });
+  try {
+    const going = pi.ask('go'); await until(() => pi.sent.length >= 1);
+    await pi.ask('/optchat answer q1 1');
+    await new Ledger(profilePath('answers-beaten')).apply({ type: 'resolve', question: 'q1', answer: 'Keep it' }, 'agent');
+    release(); await going; await sleep(200);
+    assert.equal(question('answers-beaten').answer, 'Keep it');
+    assert.doesNotMatch(pi.sent[1], /Delete it\\n\(Recorded in the ledger/, 'the agent is not told it was recorded');
+    assert.match(pi.sent[1], /Not recorded: q1 had already been answered by the agent: Keep it/);
+    assert.match(pi.notes.join('\n'), /q1 had already been answered by the agent \(Keep it\)/);
+    assert.doesNotMatch(pi.notes.join('\n'), /Recorded your answer/);
+  } finally { await pi.close(); }
+});
+
+test('/optchat answer still queued when Pi quits: the journal brings it back and the question is resolved with it', async () => {
+  await answerProfile('answers-quit');
+  const { reply, release } = gated(false);
+  const pi = await headless('rpc', { flag: 'answers-quit', reply });
+  const going = pi.ask('go'); await until(() => pi.sent.length >= 1);
+  await pi.ask('/optchat answer q1 2');
+  const closing = pi.close(); await sleep(500); release();
+  await Promise.race([going.catch(() => {}), sleep(3000)]); await Promise.race([closing, sleep(3000)]);
+  const q = question('answers-quit');
+  assert.deepEqual([q.answer, q.answeredBy], ['Keep it', 'user'], 'resolved from the recovered journal');
+  const next = await headless('print', { flag: 'answers-quit' });
+  try {
+    await next.ask('what is open?');
+    assert.ok(next.sent.at(-1)!.includes('[ledger answer] My answer to q1'), 'memory has the answer');
+    assert.doesNotMatch(next.sent.at(-1)!, /open q1/);
+  } finally { await next.close(); }
+});
+
+test('/optchat answer is refused while /undo runs, with nothing sent or recorded', async () => {
+  await answerProfile('answers-undo');
+  const pi = await headless('print', { flag: 'answers-undo' });
+  try {
+    await pi.ask('hello');
+    const sent = pi.sent.length;
+    const undoing = pi.ask('/undo');
+    await pi.ask('/optchat answer q1 1');
+    await undoing;
+    assert.ok(pi.notes.some(n => /\/undo is still taking back your last message\. Try again in a moment; nothing was recorded/.test(n)), `notes: ${pi.notes.join(' | ')}`);
+    assert.ok(!pi.notes.some(n => /has not reached the agent/.test(n)), 'refused before sending, not sent and swallowed');
+    assert.equal(question('answers-undo').answered, undefined);
+    assert.equal(pi.sent.length, sent);
+  } finally { await pi.close(); }
+});
+
+test('/optchat answer warns when the thread\'s agents run in another live session, and only then', async () => {
+  for (const [label, pid, warn] of [['another live process', process.ppid, true], ['this process', process.pid, false], ['no pid', undefined, false], ['a dead process', 2 ** 22 - 3, false]] as const) {
+    const name = `answers-warn-${label.replace(/\W+/g, '-')}`;
+    const ledger = await answerProfile(name);
+    await ledger.apply({ type: 'run', thread: 't1', run: 'a1', state: 'running', title: 'worker', pid }, 'optchat');
+    const pi = await headless('print', { flag: name });
+    try {
+      await pi.ask('/optchat answer q1 2');
+      assert.equal(pi.notes.some(n => /another session/.test(n)), warn, label);
+    } finally { await pi.close(); }
+  }
 });

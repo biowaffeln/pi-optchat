@@ -10,6 +10,7 @@ import { bytes, end, flat, isEntry, Memory, start, type Entry, type Compressor, 
 import { sessionMessages } from './runs.ts';
 import { noteReceipt, notesText, peekNotes } from './peers.ts';
 import { reportReceipt } from './transcript.ts';
+import { Ledger, recoverAnswers } from './ledger.ts';
 import { atomicWrite, FileStore, type Mime, type Saved, type Store } from './store.ts';
 import { finishUndo } from './undo.ts';
 
@@ -265,7 +266,10 @@ export async function recoverBranches(profile: string, warn: (text: string) => v
         const entry: Entry = { i: next++, kind, text, date, size: bytes(`${kind}: ${text}`), receipt };
         store.append(entry); entries.push(entry); known.add(receipt);
       };
-      for (const item of journal(join(dir, 'pending-inputs.json'))) if (typeof item.id === 'string') log('user', String(item.text), String(item.date), item.id);
+      const inputs = journal(join(dir, 'pending-inputs.json'));
+      for (const item of inputs) if (typeof item.id === 'string') log('user', String(item.text), String(item.date), item.id);
+      // An /optchat answer the branch never delivered says it is recorded: make it so, if its question is still open.
+      await recoverAnswers(new Ledger(profile), inputs.map(item => String(item.text)), warn);
       for (const item of journal(join(dir, 'pending-reports.json'))) {
         const text = typeof item === 'string' ? item : String(item.text);
         log('work', text, new Date().toISOString(), reportReceipt(text));

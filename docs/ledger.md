@@ -73,9 +73,11 @@ Why a log: a second process (the web board below) can watch one file grow and se
 
 The answer is sent into the session as a user message: it starts a turn, or, mid-turn, is steered into the running one like typed input, so the agent takes it at its next step. It is journaled like typed input too, so a crash before the agent takes it still leaves it in memory, and Esc hands it back to the editor as it does typed input. The `resolve` event (`by: "user"`) is written when the agent takes the message, not before, so the ledger never shows an answer as given that the agent never saw:
 
-- Refused up front, with nothing recorded: while `/undo` runs or an import is open (Pi would swallow the message).
-- Idle: the command waits until the agent takes it. If Pi drops it instead (a failed login, another extension taking the input), the user is told nothing was recorded and the question is still open. In print and JSON mode the command also waits for the turn to end, since Pi exits when it returns.
-- Mid-turn: the command says it was sent, and the "recorded, the agent has it" notice comes when the agent takes it.
+- Refused up front, with nothing recorded: while `/undo` runs or an import is open (Pi would swallow the message), and while an earlier answer to the same question is still on its way (one question, one answer in flight).
+- Idle: the command waits until the agent takes it. A turn that hasn't begun within about 2 seconds (Pi stays idle through its preflight, but OptChat sees the turn begin in `before_agent_start`) was dropped: a failed login, another extension taking the input. The user is told the question is still open and to run the command again, which replaces the lost answer. If the lost answer arrives after all it is recorded then; if a retry replaced it with a different answer, the agent is told to ignore the old one. In print and JSON mode the command also waits for the turn to end, since Pi exits when it returns.
+- Mid-turn: the command says it was sent, and the "recorded, the agent has it" notice comes when the agent takes it. One that leaves Pi's queue instead (Esc) is reported when the turn ends, and can be sent again.
+- Someone else answered first (another session, the board, the agent): the ledger keeps the first answer, the user hears so, and the message the agent gets says it was not recorded and which answer stands.
+- Pi quits or crashes with an answer still queued: the journal puts it in memory like any undelivered input, and recovery (on quit, at the next start, or when another session merges the crashed branch) resolves its question as the user's if it is still open, so memory and the ledger agree.
 - If the thread's live agents run in another session (by PID and machine), the user is warned to pass the answer on there, since this session's agent can't message them.
 
 ```

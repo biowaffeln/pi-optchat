@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { BLOCK_CHARS, answerList, answerMessage, findAnswer, fold, Ledger, ledgerBlock, ledgerReport, ledgerTool, parseEvents, pendingQuestions, waited } from '../src/ledger.ts';
+import { BLOCK_CHARS, parseAnswerMessage, recoverAnswers, answerList, answerMessage, findAnswer, fold, Ledger, ledgerBlock, ledgerReport, ledgerTool, parseEvents, pendingQuestions, waited } from '../src/ledger.ts';
 import { LEDGER_DOC } from '../src/prompts.ts';
 
 const clock = (start = Date.parse('2026-12-09T10:00:00Z')) => { let t = start; return () => new Date(t += 60_000); };
@@ -163,4 +163,22 @@ test('the prompt says an /optchat answer is already resolved and a chat answer s
   assert.match(LEDGER_DOC, /\[ledger answer\]/);
   assert.match(LEDGER_DOC, /already\s+recorded as resolved/);
   assert.match(LEDGER_DOC, /plain chat still needs\s+ledger resolve/);
+});
+
+test('an answer message reads back to its question and answer; recovery resolves the ones still open, as the user', async () => {
+  const ledger = await sample(), state = ledger.state();
+  const t1 = state.threads[0], q1 = t1.questions[0];
+  const text = answerMessage(t1, q1, 'line one\n> not a quote\nline three');
+  assert.deepEqual(parseAnswerMessage(state, text), { question: 'q1', answer: 'line one\n> not a quote\nline three' });
+  const multi = { ...q1, text: 'Two\nlines?' };
+  assert.deepEqual(parseAnswerMessage(fold([]), answerMessage(t1, multi, 'x')), undefined, 'a question the ledger lacks reads as nothing');
+  assert.equal(parseAnswerMessage(state, 'hello'), undefined);
+  assert.equal(parseAnswerMessage(state, text.replace('Delete Live-old-v5?', 'Something else?')), undefined, 'the quote must match the question');
+  const t2 = state.threads[1];
+  await ledger.apply({ type: 'resolve', question: 'q2', answer: 'MIT' });
+  const resolved = await recoverAnswers(ledger, ['typed input', text, answerMessage(t2, t2.questions[0], 'GPL'), text]);
+  assert.equal(resolved, 1, 'q1 once; q2 was answered already; plain input is left alone');
+  const after = ledger.state().threads;
+  assert.deepEqual([after[0].questions[0].answer, after[0].questions[0].answeredBy], ['line one > not a quote line three', 'user'], 'stored flat, as every answer is');
+  assert.equal(after[1].questions[0].answer, 'MIT');
 });

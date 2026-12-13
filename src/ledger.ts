@@ -489,3 +489,33 @@ export function answerMessage(thread: Thread, q: Question, answer: string) {
     ...q.text.split('\n').map(line => `> ${line}`), answer,
     '(Recorded in the ledger as resolved by /optchat answer; no ledger resolve needed. Act on it.)'].join('\n');
 }
+/** The question and answer an /optchat answer message carries, read back against the ledger: the header names the question,
+ * and its quoted lines must match that question's text. Anything else (typed input, a question the ledger lacks) is undefined. */
+export function parseAnswerMessage(state: LedgerState, text: string): { question: string; answer: string } | undefined {
+  const head = /^\[ledger answer\] My answer to (q\d+) on thread (t\d+)[^\n]*:\n/.exec(text);
+  if (!head) return undefined;
+  const found = questionOf(state.threads, head[1]);
+  if (!found || found.thread.id !== head[2]) return undefined;
+  const quoted = found.question.text.split('\n').map(line => `> ${line}\n`).join(''), body = text.slice(head[0].length);
+  if (!body.startsWith(quoted)) return undefined;
+  const lines = body.slice(quoted.length).split('\n');
+  if (lines.length < 2 || !lines.at(-1)!.startsWith('(')) return undefined;
+  return { question: head[1], answer: lines.slice(0, -1).join('\n') };
+}
+/** Resolves, as the user's, the questions that journaled /optchat answer messages answer and that are still open: inputs a
+ * session never delivered are recovered into memory, and an answer there must not read as recorded while the ledger says open.
+ * Returns how many it resolved; one it can't write only warns. */
+export async function recoverAnswers(ledger: Ledger, texts: Iterable<string>, warn: (text: string) => void = () => {}) {
+  let resolved = 0;
+  for (const text of texts) {
+    const found = parseAnswerMessage(ledger.state(), text);
+    if (!found) continue;
+    const question = questionOf(ledger.state().threads, found.question)?.question;
+    if (!question || question.answered) continue;
+    try { await ledger.apply({ type: 'resolve', ...found }, 'user'); resolved++; }
+    catch (error) { if (!(error instanceof AlreadyAnswered)) warn(`Could not record the recovered answer to ${found.question}: ${error instanceof Error ? error.message : String(error)}`); }
+  }
+  return resolved;
+}
+/** Who answered a question, for the user ("you") or the agent ("the user"). */
+export const answeredBy = (q: Question, to: 'user' | 'agent') => q.answeredBy === 'user' ? (to === 'user' ? 'you' : 'the user') : who(q.answeredBy ?? 'agent');
