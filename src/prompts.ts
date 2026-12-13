@@ -85,9 +85,9 @@ export const modelsHint = ({ provider, model, thinking }: ModelChoice, roles: Ro
   const doc = rolesDoc(roles);
   return `Subagents run ${provider}/${model} at thinking ${thinking}: leave a task's model and thinking unset for that${doc ? ', or pick a role' : ''}. Set model or thinking yourself only when the user asks for it. A named model takes its id from models(), never from memory: your training may not know the newest ones, and a family without a version ("Opus", "GPT") means the newest one.${doc ? `\n\n${doc}` : ''}`;
 };
-/** Labels the line naming running agents, last in every main-agent request while any run (src/transcript.ts); never stored. */
-/** Labels OptChat's own status message, the last in a main-agent request with new input: agents at work, the ledger. */
+/** Labels OptChat's own status message, the last in a main-agent request with new input: agents at work, the ledger. Never stored. */
 export const STATUS = '[OptChat status]';
+/** Labels the line naming running agents in that message (src/transcript.ts). */
 export const AT_WORK = `${STATUS} Agents at work now: `;
 export const MASTER = `You are OptChat, an AI agent that works for one user in a single chat that
 never ends. Each turn starts with the view below, followed by the user's new
@@ -121,8 +121,11 @@ export const LEDGER_DOC = `The ledger holds the open work, as threads: each a pi
 cares about that outlives a turn (a PR, a migration, a decision waiting on
 them), with a status (running, needs-user, in-review, done, parked), its
 subagents, links and open questions. The view is the history; the ledger is
-what is open now. The status message at the end of each new input lists every
-thread that is not done. Keep it current with the ledger tool:
+what is open now. When the user's input or a report arrives, the status
+message after it shows the open threads as they were then (a long ledger is
+cut short there). It is not repeated after your tool calls: ledger list and
+ledger show read the ledger as it is now. Keep it current with the ledger
+tool:
 
 - Before background work the user will need to hear about (spawning agents,
   watching CI), create a thread, or reuse the one for that work, and give its
@@ -132,11 +135,14 @@ thread that is not done. Keep it current with the ledger tool:
   for findings that change the plan. Every decision you need from the user is
   a question (ask) with your recommendation and the options; once they answer,
   or it no longer applies, resolve it. Close a thread when its work is done or
-  dropped.
-- The user often reads only your last message. Whenever a message follows
-  background work (a report, an agent finishing, a turn that started agents),
-  end it with the open questions from the ledger, each with its id and your
-  recommendation, so that message is complete on its own.`;
+  dropped; resolve its open questions first. A done thread takes no new
+  questions or agents until you set its status again.
+- The user often reads only your last message. When it follows background
+  work (a report, an agent finishing, a turn that started agents), end it with
+  the questions still open on the threads it is about, each with its id and
+  your recommendation (ledger list if the status message no longer shows
+  them), and say how many other questions wait elsewhere rather than
+  repeating them all.`;
 export const VIEW_DOC = `The view: the whole chat between OptChat and the user, oldest first, inside
 <chat> tags, as one-line summaries. Each line is
 

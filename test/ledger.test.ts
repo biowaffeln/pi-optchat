@@ -1,11 +1,12 @@
 import { test } from 'node:test';
+import { fork as forkProcess } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdtempSync, readFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createAssistantMessageEventStream, type AssistantMessage } from '@earendil-works/pi-ai';
 import { createAgentSession, ModelRegistry, ModelRuntime } from '@earendil-works/pi-coding-agent';
-import { fold, Ledger, ledgerBlock, LEDGER_HEAD, ledgerReport, ledgerTool, parseEvents, toChange, type LedgerEvent } from '../src/ledger.ts';
+import { BLOCK_CHARS, fold, Ledger, ledgerBlock, LEDGER_HEAD, ledgerReport, ledgerTool, parseEvents, pidAlive, recordRun, seenRun, toChange, type LedgerEvent } from '../src/ledger.ts';
 import { Children } from '../src/agents.ts';
 import { Memory } from '../src/memory.ts';
 import { cachePayload } from '../src/cache.ts';
@@ -13,6 +14,7 @@ import { buildContext } from '../src/transcript.ts';
 import { emptyUsage } from '../src/usage.ts';
 import { LEDGER_DOC, MASTER } from '../src/prompts.ts';
 import type { RunInfo } from '../src/runs.ts';
+import type { AgentMessage } from '@earendil-works/pi-agent-core';
 
 const clock = (start = Date.parse('2026-12-09T10:00:00Z')) => { let t = start; return () => new Date(t += 60_000); };
 const profile = () => mkdtempSync(join(tmpdir(), 'optchat-ledger-'));
@@ -59,6 +61,19 @@ test('two processes (two Ledger objects) writing at once each get their own ids,
   assert.equal(JSON.parse(readFileSync(a.snapshot, 'utf8')).events, 10);
 });
 
+test('real processes writing at once: no write fails and no id is handed out twice', async () => {
+  const dir = profile(), processes = 6, each = 15;
+  const outputs = await Promise.all(Array.from({ length: processes }, () => new Promise<string[]>((done, fail) => {
+    const child = forkProcess(new URL('./fixtures/ledger-writer.ts', import.meta.url).pathname, [dir, String(each)], { execArgv: ['--import', 'tsx'], stdio: ['ignore', 'pipe', 'inherit', 'ipc'] });
+    let out = ''; child.stdout!.on('data', d => { out += d; });
+    child.on('error', fail); child.on('exit', code => code === 0 ? done(JSON.parse(out) as string[]) : fail(new Error(`writer exited ${code}`)));
+  })));
+  assert.deepEqual(outputs.flat(), [], 'every write succeeded');
+  const ids = parseEvents(readFileSync(join(dir, 'ledger', 'events.jsonl'), 'utf8')).map(e => e.thread);
+  assert.equal(ids.length, processes * each);
+  assert.equal(new Set(ids).size, ids.length, 'no duplicate thread ids');
+});
+
 test('a torn last line, a newer event and a stray event are skipped, and the next write starts a fresh line', async () => {
   const dir = profile(), ledger = new Ledger(dir);
   await ledger.apply({ type: 'create', title: 'One' });
@@ -92,7 +107,7 @@ test('the status block lists every thread not done, what waits on the user first
   await ledger.apply({ type: 'close', thread: 't3' });
   await ledger.apply({ type: 'run', thread: 't1', run: 'r1', state: 'running', title: 'Build it' });
   await ledger.apply({ type: 'ask', thread: 't2', text: 'MIT or GPL?', recommendation: 'MIT', options: ['MIT', 'GPL'] });
-  const block = ledgerBlock(ledger.state(), new Date('2026-12-09T12:00:00Z'))!;
+  const block = ledgerBlock(ledger.state(), { now: new Date('2026-12-09T12:00:00Z') })!;
   assert.ok(block.startsWith(LEDGER_HEAD));
   assert.ok(block.indexOf('t2 · needs-user') < block.indexOf('t1 · running'));
   assert.ok(!block.includes('Finished one'));
@@ -104,6 +119,10 @@ test('the status block lists every thread not done, what waits on the user first
   assert.match(ledgerReport(new Ledger(profile()).state()), /The ledger is empty/);
 });
 
+const call: AgentMessage = { role: 'assistant', content: [{ type: 'toolCall', id: 'c', name: 'ledger', arguments: {} }], api: 'anthropic-messages', provider: 'p', model: 'm',
+  stopReason: 'toolUse', usage: emptyUsage(), timestamp: 0 };
+const toolResult: AgentMessage = { role: 'toolResult', toolCallId: 'c', toolName: 'ledger', content: [{ type: 'text', text: 'ok' }], isError: false, timestamp: 0 };
+
 test('the status block rides in the uncached status message, and the prompt tells the agent to keep the ledger', () => {
   const block = `${LEDGER_HEAD}\nt1 · running · X`;
   const user = { role: 'user' as const, content: 'hi', timestamp: 0 };
@@ -113,7 +132,12 @@ test('the status block rides in the uncached status message, and the prompt tell
   const payload = { messages: [{ role: 'user', content: [{ type: 'text', text: view }, { type: 'text', text: 'hi' }] }, { role: 'user', content: [{ type: 'text', text: block }] }] };
   const output = cachePayload(payload) as typeof payload;
   assert.ok(!('cache_control' in output.messages[1].content[0]), 'never marked: it changes between calls');
-  assert.match(LEDGER_DOC, /end it with the open questions from the ledger/);
+  assert.deepEqual(output.messages[0].content.at(-1), { type: 'text', text: 'hi', cache_control: { type: 'ephemeral' } }, 'the turn\'s mark sits on the input before it');
+  const afterTool = buildContext([user], [user, call, toolResult], view, 'prompt', [], block);
+  assert.ok(!afterTool.some(m => m.role === 'user' && JSON.stringify(m.content).includes(LEDGER_HEAD)), 'not repeated after a tool result');
+  assert.match(LEDGER_DOC, /ledger list and\nledger show read the ledger as it is now/);
+  assert.match(LEDGER_DOC, /the questions still open on the threads it is about/);
+  assert.doesNotMatch(LEDGER_DOC, /every\s+thread that is not done/, 'the block can be cut short');
   assert.match(MASTER, /what the ledger holds/);
 });
 
@@ -165,4 +189,131 @@ test('a run spawned on a thread is recorded there when it starts and when it end
   await ledger.settle();
   assert.deepEqual(seen, ['running', 'completed', 'running', 'completed'], 'a resume is recorded as running again');
   await children.close(); await memory.close();
+});
+
+/** A Children whose synthetic model answers "done", fails a task that says "FAIL", and works on a task that says "HANG" until aborted.
+ * Runs on a thread are recorded with recordRun, as OptChat does. */
+async function harness(dir: string, ledger: Ledger, warnings: string[] = []) {
+  const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models-cache.json'), refreshOnCreate: false });
+  runtime.registerProvider('optchat-test', {
+    baseUrl: 'https://invalid.local', apiKey: 'synthetic', api: 'openai-completions',
+    models: [{ id: 'child', name: 'Synthetic child', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 1000 }],
+    streamSimple: (model, context, options) => {
+      const stream = createAssistantMessageEventStream();
+      const task = JSON.stringify(context.messages.filter(m => m.role === 'user'));
+      const message: AssistantMessage = { role: 'assistant', content: [{ type: 'text', text: 'done' }], api: model.api, model: model.id, provider: model.provider, stopReason: 'stop', timestamp: Date.now(), usage: emptyUsage() };
+      void (async () => {
+        stream.push({ type: 'start', partial: message });
+        if (task.includes('HANG') && !context.messages.some(m => m.role === 'assistant')) await new Promise<void>(resolve => { options?.signal?.addEventListener('abort', () => resolve(), { once: true }); if (options?.signal?.aborted) resolve(); });
+        if (options?.signal?.aborted) { message.stopReason = 'aborted'; stream.push({ type: 'error', reason: 'aborted', error: message }); }
+        else if (task.includes('FAIL')) { message.stopReason = 'error'; message.errorMessage = 'synthetic failure'; stream.push({ type: 'error', reason: 'error', error: message }); }
+        else stream.push({ type: 'done', reason: 'stop', message });
+        stream.end();
+      })();
+      return stream;
+    },
+  });
+  const memory = new Memory(join(dir, 'memory'), async input => input.source.slice(0, 100), () => {});
+  const children = new Children(memory, new ModelRegistry(runtime), () => ({ provider: 'optchat-test', model: 'child', thinking: 'minimal' }), () => '',
+    async () => {}, text => { warnings.push(text); }, join(dir, 'branch'), { onRun: info => recordRun(ledger, info, text => { warnings.push(text); }), createSession: options => createAgentSession({ ...options, modelRuntime: runtime }) });
+  return { children, memory };
+}
+
+test('a thread records its runs failing, pausing, being stopped and being cut off by Pi closing', async () => {
+  const dir = profile(), ledger = new Ledger(dir), warnings: string[] = [];
+  await ledger.apply({ type: 'create', title: 'Work' });
+  const { children, memory } = await harness(dir, ledger, warnings);
+  const [paused, failed, cut] = await children.spawn([{ task: 'HANG one', thread: 't1' }, { task: 'FAIL', thread: 't1' }, { task: 'HANG two', thread: 't1' }], dir);
+  await until(() => children.history.records.get(failed)?.state === 'failed');
+  assert.equal(await children.interrupt(paused), 'paused');
+  await until(() => children.history.records.get(paused)?.state === 'paused');
+  await ledger.settle();
+  assert.equal(ledger.thread('t1')?.runs.find(r => r.id === paused)?.state, 'paused');
+  assert.equal(ledger.thread('t1')?.runs.find(r => r.id === paused)?.pid, process.pid, 'recorded with the process whose session runs it');
+  await children.stop(paused);
+  await until(() => children.history.records.get(paused)?.state === 'stopped');
+  await children.close(); await ledger.settle(); await memory.close();
+  const states = Object.fromEntries(ledger.thread('t1')!.runs.map(r => [r.id, r.state]));
+  assert.deepEqual(states, { [paused]: 'stopped', [failed]: 'failed', [cut]: 'interrupted' });
+  assert.ok(!ledger.thread('t1')!.log.some(l => l.text.includes(`${cut} stopped`)), 'a cut-off run is reported once, as interrupted');
+  assert.deepEqual(warnings, []);
+});
+
+test('a session that was killed: the next start on its branch records its runs interrupted, and until then readers see them as gone', async () => {
+  const dir = profile(), ledger = new Ledger(dir);
+  await ledger.apply({ type: 'create', title: 'Work' });
+  const first = await harness(dir, ledger);
+  const [id] = await first.children.spawn([{ task: 'HANG', thread: 't1' }], dir);
+  await until(() => first.children.history.records.get(id)?.state === 'running');
+  await ledger.settle();
+  // A kill: nothing is closed and nothing more is recorded. The run's metadata still says running, and so does the thread, from a process that is gone.
+  const record = join(dir, 'branch', 'runs', `${id}.optchat.json`), saved = readFileSync(record, 'utf8');
+  await first.children.close(); await ledger.settle(); await first.memory.close();
+  writeFileSync(record, saved);
+  const dead = 2 ** 22 + 12345;
+  assert.equal(pidAlive(dead), false);
+  await ledger.apply({ type: 'run', thread: 't1', run: id, state: 'running', pid: dead }, 'optchat');
+  const block = ledgerBlock(ledger.state())!;
+  assert.match(block, new RegExp(`last finished: ${id} interrupted \\(its session is gone\\)`), 'another session sees the run as gone, not running');
+  assert.doesNotMatch(block, /agents:/);
+  assert.equal(seenRun({ id: 'x', state: 'paused', started: '', pid: process.pid }).state, 'paused', 'a live session\'s paused run stays paused');
+  assert.equal(seenRun({ id: 'x', state: 'running', started: '' }).state, 'running', 'a run recorded before pids were is taken at its word');
+  const second = await harness(dir, ledger);
+  await ledger.settle();
+  assert.equal(ledger.thread('t1')?.runs[0].state, 'interrupted', 'the next start on the branch writes it down');
+  assert.equal(ledger.thread('t1')?.runs[0].pid, process.pid);
+  await second.children.close(); await second.memory.close();
+});
+
+test('the ledger tool reads with list and show; the status block is capped and points to list', async () => {
+  const dir = profile(), ledger = new Ledger(dir, clock()), tool = ledgerTool(() => ledger);
+  assert.match((await tool.execute('c', { action: 'list' })).content[0].text, /The ledger is empty/);
+  for (let i = 1; i <= 30; i++) await ledger.apply({ type: 'create', title: `Thread number ${i} ${'with a long title '.repeat(5)}`, status: i === 30 ? 'needs-user' : 'running' });
+  await ledger.apply({ type: 'link', thread: 't1', ref: `https://example.com/${'x'.repeat(300)}` });
+  await ledger.apply({ type: 'ask', thread: 't30', text: 'Which?', options: ['a', 'b', 'c', 'd', 'e', 'f'] });
+  await ledger.apply({ type: 'note', thread: 't1', text: 'first note' });
+  await ledger.apply({ type: 'close', thread: 't2' });
+  const block = ledgerBlock(ledger.state())!;
+  assert.ok(block.length <= BLOCK_CHARS + 400, `capped (${block.length} chars)`);
+  assert.match(block, /^t30 · needs-user/m, 'what waits on the user comes first');
+  assert.match(block, /\[a \/ b \/ c \/ d \/ \+2 more\]/);
+  assert.match(block, /\+\d+ more open: .*t3 \(running\)\. ledger list shows them all\./);
+  const list = (await tool.execute('c', { action: 'list' })).content[0].text;
+  assert.match(list, /Open threads \(29\)/); assert.match(list, /^t1 · running/m); assert.match(list, /1 done: t2 Thread number 2/);
+  assert.match(list, /https:\/\/example\.com\/x+…/, 'link refs are cut short outside show');
+  const shown = (await tool.execute('c', { action: 'show', thread: 't1' })).content[0].text;
+  assert.match(shown, /log:\n.* created \(running\)/); assert.match(shown, /first note/); assert.ok(shown.includes('x'.repeat(300)));
+  await assert.rejects(tool.execute('c', { action: 'show' }), /show needs a thread id/);
+  await assert.rejects(tool.execute('c', { action: 'show', thread: 't99' }), /No ledger thread t99/);
+});
+
+test('a done thread takes no question or agent until reopened, and a thread with open questions does not close', async () => {
+  const dir = profile(), ledger = new Ledger(dir);
+  await ledger.apply({ type: 'create', title: 'Work' });
+  await ledger.apply({ type: 'ask', thread: 't1', text: 'Merge?' });
+  await assert.rejects(ledger.apply({ type: 'close', thread: 't1' }), /t1 still has open questions: q1/);
+  await assert.rejects(ledger.apply({ type: 'status', thread: 't1', status: 'done' }), /still has open questions/);
+  await ledger.apply({ type: 'resolve', question: 'q1', answer: 'merged' });
+  await ledger.apply({ type: 'close', thread: 't1' });
+  await assert.rejects(ledger.apply({ type: 'ask', thread: 't1', text: 'Again?' }), /t1 is done.*Reopen it first/);
+  assert.throws(() => ledger.require(['t1']), /t1 is done/);
+  await ledger.apply({ type: 'note', thread: 't1', text: 'a note on a done thread is fine' });
+  await ledger.apply({ type: 'run', thread: 't1', run: 'late', state: 'completed' }, 'optchat');
+  assert.equal(ledger.thread('t1')?.runs[0].state, 'completed', 'a run that ends after its thread closed is still recorded');
+  await ledger.apply({ type: 'status', thread: 't1', status: 'running', note: 'reopened' });
+  ledger.require(['t1']);
+  await ledger.apply({ type: 'ask', thread: 't1', text: 'Again?' });
+});
+
+test('require with no thread never reads the log; state.events counts lines, skipped ones too', async () => {
+  const dir = profile(), ledger = new Ledger(dir);
+  mkdirSync(ledger.log, { recursive: true }); // unreadable as a file
+  ledger.require([]);
+  assert.throws(() => ledger.require(['t1']));
+  const other = new Ledger(profile());
+  await other.apply({ type: 'create', title: 'One' });
+  appendFileSync(other.log, 'not json\n');
+  await other.apply({ type: 'note', thread: 't1', text: 'two' });
+  const lines = readFileSync(other.log, 'utf8').split('\n').filter(l => l.trim()).length;
+  assert.equal(other.state().events, lines); assert.equal(JSON.parse(readFileSync(other.snapshot, 'utf8')).events, lines);
 });

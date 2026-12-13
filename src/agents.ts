@@ -181,6 +181,8 @@ export class Children {
     this.current = memory;
     this.history = new RunHistory(profileDirectory);
     for (const warning of this.history.warnings) warn(warning);
+    // A run the last Pi left active is interrupted now; its thread hears so, since this is the only process that will tell it.
+    for (const run of this.history.recovered) this.record(run);
     for (const run of this.history.records.values()) {
       if (!run.sessionFile || !options.usage) continue;
       try {
@@ -259,6 +261,10 @@ export class Children {
   private readonly reported = new Map<string, RunState>();
   private save(info: RunInfo) {
     this.history.save(info); this.changed();
+    this.record(info);
+  }
+  /** Tells the run's ledger thread its new state, once per state. */
+  private record(info: RunInfo) {
     if (!info.thread || !this.options.onRun || !RECORDED_RUN_STATES.includes(info.state) || this.reported.get(info.id) === info.state) return;
     // A cut-off run is reported once it is interrupted, not as the stop on the way there.
     if (info.state === 'stopped' && info.cutOff) return;
@@ -441,7 +447,8 @@ export class Children {
   private delegationTools(parentId: string, cwd: string, levels: number, maxAgents: number) {
     return [{ name: 'spawn', label: 'Delegate task', description: `Delegate parts of your task. Results arrive automatically after this run; never poll or sleep waiting. models() lists the ids a task's model may name. Maximum depth ${levels} and ${maxAgents} active agents per profile.`,
       parameters: Type.Object({ tasks: TASKS }),
-      execute: async (_id: string, args: { tasks: Task[] }, signal?: AbortSignal) => result(await this.start(args.tasks, cwd, signal, parentId)),
+      // Only the main agent's runs go on a ledger thread; a nested task that names one anyway (TASKS has no such field) drops it.
+      execute: async (_id: string, args: { tasks: Task[] }, signal?: AbortSignal) => result(await this.start(args.tasks.map(({ thread: _thread, ...task }) => task), cwd, signal, parentId)),
     }, { name: 'tell', label: 'Guide child', description: 'Send guidance to one of your direct children. A finished child is resumed with its earlier conversation, and its new report arrives automatically.',
       parameters: Type.Object({ id: Type.String(), message: Type.String() }),
       execute: async (_id: string, args: { id: string; message: string }) => {

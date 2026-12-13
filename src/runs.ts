@@ -76,6 +76,8 @@ export function sessionMessages(file: string): AgentMessage[] {
 export class RunHistory {
   readonly records = new Map<string, RunInfo>();
   readonly warnings: string[] = [];
+  /** Runs a crash or kill left active, marked interrupted while loading, so their owner can say so where else they are recorded (the ledger). */
+  readonly recovered: RunInfo[] = [];
   private readonly directory: string;
   constructor(profileDirectory: string) {
     this.directory = join(profileDirectory, 'runs');
@@ -95,7 +97,7 @@ export class RunHistory {
           transition(run, 'interrupted'); run.ended = Date.now();
           run.report = CUT_OFF;
           for (const g of run.guidance) if (g.state === 'queued') g.state = 'undelivered';
-          this.save(run);
+          this.save(run); this.recovered.push(run);
         }
       } catch { this.warnings.push(`Could not read run metadata: ${file}`); }
     }

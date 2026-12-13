@@ -17,7 +17,7 @@ import { registerNoteRenderer, registerReportRenderer, type NoteDetails, type Re
 import { memoryTools, result, searchTool } from './tools.ts';
 import { askPeer, livePeers, logNotes, notePeer, noteReceipt, notesText, peekNotes, peersText, publishTurn, publishView, turnLines, type Note } from './peers.ts';
 import { Children, loadedBuiltins, MAIN_TASKS, modelsTool, refreshContextFiles } from './agents.ts';
-import { Ledger, ledgerBlock, ledgerReport, ledgerTool } from './ledger.ts';
+import { Ledger, ledgerBlock, ledgerReport, ledgerTool, recordRun } from './ledger.ts';
 import { isActiveRun, type RunInfo } from './runs.ts';
 import { exportBrowser } from './browser.ts';
 import { Inbox } from './inbox.ts';
@@ -217,7 +217,8 @@ export default function optchat(pi: ExtensionAPI) {
     try { old.branch.setStatus({ cwd: old.branch.info.cwd, pid: process.pid, created: old.branch.info.created, closing: true }); } catch { /* a status is a courtesy */ }
     try {
       await recovery;
-      await old.children.close(); flush();
+      // The runs close() stopped or cut off are recorded on their threads before Pi may exit.
+      await old.children.close(); await old.ledger.settle(); flush();
       if (!pendingImport(old.dir)) {
         old.inbox.recover(old.memory);
         // Reports this session never got to deliver go into its memory as they are, so the trunk has them: the next session
@@ -358,10 +359,7 @@ export default function optchat(pi: ExtensionAPI) {
       if (recoveredInputs) ctx.ui.notify(`Recovered ${recoveredInputs} unanswered inputs into ${name}'s memory. Ask to continue them when ready.`, 'info');
       const ledger = new Ledger(dir);
       // Runs spawned on a ledger thread are recorded there as they start, pause and end; a failed write only warns.
-      const onRun = (info: RunInfo) => {
-        if (info.thread) void ledger.apply({ type: 'run', thread: info.thread, run: info.id, state: info.state, title: info.title }, 'optchat')
-          .catch(error => ctx.ui.notify(`OptChat could not record ${info.id} on ledger thread ${info.thread}: ${errorText(error)}`, 'warning'));
-      };
+      const onRun = (info: RunInfo) => recordRun(ledger, info, text => ctx.ui.notify(text, 'warning'));
       const children = new Children(memory, ctx.modelRegistry, () => config.subagent, () => `${instructions(dir)}\n\n${IMPORT_GUIDANCE}`,
         deliverReport, text => ctx.ui.notify(text, 'error'), started.dir, { parentSession: sessionId, usage, builtins: () => loadedBuiltins(pi), settings: () => config, roles: () => config.roles ?? {}, hold: holdReports, onRun });
       const loggedReports = new Set(memory.root.map(e => e.receipt));
