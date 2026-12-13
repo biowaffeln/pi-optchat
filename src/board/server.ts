@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync, realpathSync } from 'node:fs';
 import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { basename, join } from 'node:path';
@@ -162,8 +162,9 @@ export class BoardServer {
       return res.end(readFileSync(fileURLToPath(new URL(`./${asset}`, import.meta.url))));
     }
     if (!url.pathname.startsWith('/api/')) throw new BoardError(404, 'Not found.');
-    const token = req.headers['x-board-token'] ?? url.searchParams.get('token');
-    if (token !== this.token) throw new BoardError(403, 'Bad or missing token. Reload the page.');
+    // The query string carries the token only for the event stream (EventSource can't set headers); never for a write.
+    const header = req.headers['x-board-token'], token = typeof header === 'string' ? header : url.pathname === '/api/events' ? url.searchParams.get('token') : null;
+    if (!this.tokenOk(token)) throw new BoardError(403, 'Bad or missing token. Reload the page.');
     if (url.pathname === '/api/state' && req.method === 'GET') return json(res, 200, await this.view());
     if (url.pathname === '/api/events' && req.method === 'GET') {
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
@@ -189,6 +190,11 @@ export class BoardServer {
     void this.push();
     return json(res, 200, { id: item.id, thread: item.thread, ...item.to && { to: item.to } });
   }
+  private tokenOk(token: string | null) {
+    if (token === null) return false;
+    const given = Buffer.from(token), wanted = Buffer.from(this.token);
+    return given.length === wanted.length && timingSafeEqual(given, wanted);
+  }
   private page(res: ServerResponse) {
     const html = readFileSync(fileURLToPath(new URL('./page.html', import.meta.url)), 'utf8')
       .replaceAll('{{token}}', this.token).replaceAll('{{profile}}', basename(this.profile).replace(/[<>&"]/g, ''));
@@ -211,6 +217,7 @@ export class BoardSession {
   private timer?: NodeJS.Timeout;
   private keeping?: Promise<unknown>;
   private closed = false;
+  private warned?: number;
   constructor(readonly profile: string, private readonly options: BoardSessionOptions) {
     this.mailbox = new Mailbox(profile, options);
   }
@@ -228,7 +235,16 @@ export class BoardSession {
       const config = readBoardConfig(this.profile), port = boardPort(this.profile);
       if (this.server && (!config.enabled || this.server.port !== port)) { const s = this.server; this.server = undefined; await s.close(); }
       if (!config.enabled || this.server) return;
-      if ((await probe(port)).kind !== 'free') return;
+      const found = await probe(port);
+      if (found.kind === 'free') this.warned = undefined;
+      else {
+        // Said once per port, not on every check: the board stays off until the port is free or another one is set.
+        if ((found.kind === 'other' || found.profile !== identity(this.profile)) && this.warned !== port) {
+          this.warned = port;
+          this.options.warn?.(`The OptChat board can't start: port ${port} is taken by ${found.kind === 'board' ? `the board of profile ${basename(found.profile)}` : 'another program'}. Pick another with /optchat board port ${port + 1}.`);
+        }
+        return;
+      }
       await this.serve(port).catch(() => { /* another session got there first, or the port is someone else's */ });
     })().finally(() => { this.keeping = undefined; });
     return this.keeping;
@@ -253,8 +269,16 @@ export class BoardSession {
       if (port < 1024 || port > 65535) throw new Error('Pick a port between 1024 and 65535.');
       saveBoardConfig(this.profile, { ...config, port });
     } else if (args) throw new Error('Use /optchat board, /optchat board stop, or /optchat board port <n>.');
-    else saveBoardConfig(this.profile, { ...config, enabled: true });
     await this.keeping;
+    if (!args && !readBoardConfig(this.profile).enabled) {
+      // Turned on only when its port is free or already has this profile's board, so a taken port is reported now, not
+      // grabbed silently whenever it frees up later.
+      const port = boardPort(this.profile), found = await probe(port);
+      if (found.kind === 'other') throw new Error(`Port ${port} is taken by another program, so the board is still off. Pick another: /optchat board port ${port + 1}`);
+      if (found.kind === 'board' && found.profile !== identity(this.profile)) throw new Error(`Port ${port} has the board of another profile (${basename(found.profile)}), so this one is still off. Pick another: /optchat board port ${port + 1}`);
+      saveBoardConfig(this.profile, { ...readBoardConfig(this.profile), enabled: true });
+    }
+    this.warned = undefined;
     if (!readBoardConfig(this.profile).enabled) return { text: `Board port set to ${boardPort(this.profile)}. Turn it on with /optchat board.` };
     await this.keep();
     const port = boardPort(this.profile), url = `http://${HOST}:${port}/`;

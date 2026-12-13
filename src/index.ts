@@ -389,10 +389,10 @@ export default function optchat(pi: ExtensionAPI) {
       setImmediate(() => { if (active?.memory === memory && !pendingImport(dir)) for (const r of queuedReports) sendReport(r); });
       // The board (docs/board.md): answers sent from the browser reach this session through the outbox, and this session
       // serves the board while it is on and no other session does.
+      // Not in a one-shot print or JSON run: it would take answers meant for a session that stays, and run them beside its own prompt.
       const a = active;
-      a.board = new BoardSession(dir, { branch: started.info.id, warn: text => ctx.ui.notify(text, 'warning'),
+      if (ctx.mode === 'tui' || ctx.mode === 'rpc') a.board = new BoardSession(dir, { branch: started.info.id, warn: text => ctx.ui.notify(text, 'warning'),
         deliver: text => pi.sendUserMessage(text, { deliverAs: 'steer', expandPromptTemplates: false }),
-        has: text => a.memory.root.some(e => e.kind === 'user' && e.text === text),
         ready: () => active === a && !stopping && !importing && !undoing && !pendingImport(dir) }).start();
     } catch (error) {
       untitle?.(); untitle = undefined; title.clear();
@@ -852,7 +852,7 @@ export default function optchat(pi: ExtensionAPI) {
     if (action === 'answer' || action.startsWith('answer ')) return answer(action.slice('answer'.length).trim(), ctx);
     if (action === 'board' || action.startsWith('board ')) {
       const a = required();
-      if (!a.board) throw new Error('The board is not ready yet; try again in a moment.');
+      if (!a.board) throw new Error(ctx.mode === 'tui' || ctx.mode === 'rpc' ? 'The board is not ready yet; try again in a moment.' : 'The board needs an interactive or RPC session: a one-shot run would stop serving it as it exits.');
       const { text, url } = await a.board.command(action.slice('board'.length).trim());
       if (url && ctx.mode === 'tui') execFile(isWindows ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open', [url], () => {});
       ctx.ui.notify(text, 'info'); return;

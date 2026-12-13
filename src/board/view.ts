@@ -25,9 +25,9 @@ export function boardView(profile: string, state: LedgerState, outbox: Item[], s
       runs: t.runs.map(r => seenRun(r, alive)),
       links: t.links, log: t.log,
       outbox: outbox.filter(i => i.thread === t.id).map(i => ({
-        id: i.id, kind: i.kind, at: i.at, state: itemState(i), ...i.question && { question: i.question },
+        id: i.id, kind: i.kind, at: i.at, state: itemState(i, alive), ...i.question && { question: i.question },
         ...i.kind === 'answer' ? { answer: i.answer } : { text: i.text },
-        ...i.to && { to: i.to, toLive: live.has(i.to) }, ...i.claims.length && { by: i.claims.at(-1)!.branch }, ...i.void && { reason: i.void },
+        ...i.to && { to: i.to, toLive: live.has(i.to) }, ...i.deliveredBy ? { by: i.deliveredBy } : i.claims.length ? { by: i.claims.at(-1)!.branch } : {}, ...i.void && { reason: i.void },
       })),
     })),
   };
