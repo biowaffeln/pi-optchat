@@ -170,3 +170,34 @@ test('OptChat wires the ledger in: the status message carries it, /optchat ledge
     assert.match(pi.notes.at(-1) ?? '', /Open threads \(1\):[^]*Wired thread/);
   } finally { await pi.close(); }
 });
+
+test('/optchat answer records the answer as the user\'s and sends it to the agent as a turn; without a picker it lists the commands', async () => {
+  createProfile('answers');
+  saveConfig(profilePath('answers'), { ...loadConfig(profilePath('answers')), compactor: { provider: 'fixture', model: 'fixture', thinking: 'off' }, subagent: { provider: 'fixture', model: 'fixture', thinking: 'off' } });
+  const ledger = new Ledger(profilePath('answers'));
+  await ledger.apply({ type: 'create', title: 'Answer thread' });
+  await ledger.apply({ type: 'ask', thread: 't1', text: 'Delete the old copy?', recommendation: 'Delete it', options: ['Delete it', 'Keep it'] });
+  const pi = await headless('print', { flag: 'answers' });
+  try {
+    await pi.ask('/optchat answer');
+    assert.match(pi.notes.at(-1) ?? '', /^Open questions \(1\):\nq1 · t1 Answer thread · waiting [^\n]+\n {2}Delete the old copy\? \[1 Delete it \/ 2 Keep it\] \(rec: Delete it\)\n {2}\/optchat answer t1 <answer>$/);
+    await pi.ask('/optchat answer t9 yes');
+    assert.match(pi.notes.at(-1) ?? '', /No ledger thread t9/);
+    assert.equal(pi.sent.length, 0, 'listing and errors start no turn');
+    await pi.ask('/optchat answer t1 2');
+    const deadline = Date.now() + 10000;
+    const main = () => pi.sent.filter(m => m.includes('You are OptChat'));
+    while (!main().length && Date.now() < deadline) await new Promise(r => setTimeout(r, 10));
+    assert.equal(main().length, 1, 'the answer starts a turn');
+    const turn = main()[0];
+    assert.ok(turn.includes(JSON.stringify('[ledger answer] My answer to q1 on thread t1 "Answer thread":\n> Delete the old copy?\nKeep it\n(Recorded').slice(1, -1)), 'the agent gets the message');
+    const q = new Ledger(profilePath('answers')).state().threads[0].questions[0];
+    assert.deepEqual([q.answer, q.answeredBy], ['Keep it', 'user']);
+    // A prompt sent while Pi settles the turn waits for that, so this waits for the note.
+    const notes = pi.notes.length;
+    await pi.ask('/optchat answer t1 1');
+    while (pi.notes.length === notes && Date.now() < deadline) await new Promise(r => setTimeout(r, 10));
+    assert.match(pi.notes.at(-1) ?? '', /t1 has no open question\. q1 was already answered by you: Keep it/);
+    assert.deepEqual(pi.errors, []);
+  } finally { await pi.close(); }
+});

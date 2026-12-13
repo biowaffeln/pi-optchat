@@ -18,7 +18,7 @@ A thread is one piece of work the user cares about that outlives a turn: a PR, a
 | `cwd` | Optional: the project it is about |
 | `runs` | Subagent runs attached to it: id, title, last state, started, ended, and the PID of the process whose session runs it |
 | `links` | PRs, branches, files: `{ ref, label? }`, one per `ref` |
-| `questions` | `{ id, text, recommendation?, options?, asked, answered?, answer? }`; ids `q1`, `q2`, … across the whole ledger |
+| `questions` | `{ id, text, recommendation?, options?, asked, answered?, answer?, answeredBy? }`; ids `q1`, `q2`, … across the whole ledger. `answeredBy` is the `by` of the resolve event: `user` for `/optchat answer`, `agent` for the tool |
 | `log` | Dated lines, one per change (the last 30 in the derived state) |
 
 The status is set only by the agent (or the user, later): nothing changes it on its own. A run finishing is logged on its thread but does not move it to `in-review` or `needs-user`, since only the agent knows which it is.
@@ -42,11 +42,13 @@ Each event is `{ "v": 1, "at": ISO date, "by": "agent" | "optchat" | "user" | �
 | `create` | `title`, `status`, `cwd?` |
 | `status` | `status`, `note?` |
 | `ask` | `question` (id), `text`, `recommendation?`, `options?` |
-| `resolve` | `question`, `answer` |
+| `resolve` | `question`, `answer` (`by: "user"` when the user answered with `/optchat answer`) |
 | `link` | `ref`, `label?` |
 | `note` | `text` |
 | `run` | `run` (id), `state` (a run state), `title?`, `pid?` |
 | `close` | `note?` (sets status `done`) |
+
+The event format is unchanged by `/optchat answer`: it writes an ordinary `resolve` with `by: "user"`. `answeredBy` exists only in the folded state, so older logs fold as before (their resolves read as the agent's).
 
 Writers append under the lock (with fsync; a write cut short is truncated away) and rewrite `state.json` (atomically, via rename) in the same critical section, so `state.json` always matches the log at the moment it was written. Its `events` field is the number of non-empty lines it was folded from, skipped ones included; a reader that sees more non-empty lines in `events.jsonl` than that may fold the log itself. Lines that don't parse (a write cut off mid-line by a crash) or don't fit the model are skipped, never fatal. An event for a thread that doesn't exist is ignored.
 
@@ -59,7 +61,26 @@ Why a log: a second process (the web board below) can watch one file grow and se
 - **Dead sessions.** Run history is per branch while the ledger is per profile, so a session that was killed leaves its runs `running` or `paused` on their threads. Two things correct that. Each `run` event carries the PID of the process whose session runs it, and readers (the status block, the tool, `/optchat ledger`) show a live-looking run whose process is gone as `interrupted (its session is gone)`; `state.json` keeps the recorded state, so another reader should make the same check. And when that branch is opened again, the runs its recovery marks interrupted are recorded on their threads like any other change. Shutdown waits for the ledger's pending writes, so the stops and cut-offs of a normal close are recorded before Pi exits.
 - **Status message**: the main agent's requests already end with an uncached `[OptChat status]` message on new input (the agents at work). The ledger block goes there too: the threads that are not done, those waiting on the user first, a few lines each (status, running agents, the last links, open questions with recommendations and up to four options). It is capped at about 4,000 characters; threads that don't fit are named by id with a pointer to `ledger list`. It is rebuilt on every request and never stored, so it costs no cache: the view and the turn keep their cache marks. It is only sent with new input, not after a tool result, so a turn reads the current ledger with `list` or `show`, and its own changes return the updated thread.
 - **Prompt**: the system prompt tells the agent to create a thread for background work, pass its id to `spawn`, keep status, links and questions current, and end a message that follows background work with the questions still open on the threads it is about, each with its recommendation (and a count of the others rather than all of them), so the last message is complete on its own.
-- **`/optchat ledger`** shows the ledger to the user: every open thread in full, with a count of done ones (`/optchat ledger all` lists those too).
+- **`/optchat ledger`** shows the ledger to the user: every open thread in full, with a count of done ones (`/optchat ledger all` lists those too). Each open question there and in the status block ends with the command that answers it: `/optchat answer t3` when it is the thread's only open question, `/optchat answer t3 q4` otherwise.
+
+## How the user answers
+
+`/optchat answer` lets the user answer an open question directly, rather than replying in chat and leaving the agent to work out which question it was.
+
+- **No arguments.** In the TUI, one open question goes straight to the answer; several show a picker first (question and thread, how long it has waited, the options and the recommendation). A question with options offers them, plus "Another answer…" for free text. Without a TUI (RPC, print) it prints the open questions, each with the exact command to answer it.
+- **`/optchat answer <thread> [question] <answer>`.** The thread's only open question takes the rest as the answer. A thread with several needs the question id or its number on the thread (`/optchat answer t2 q3 no`, `/optchat answer t2 2 no`); `/optchat answer q3 no` works too. When the question has options, an option's number or label (any case) records that option.
+- Errors say what is wrong: no such thread or question, no open question on the thread (with the last answer and who gave it), a question already answered, a question id that belongs to another thread, no answer text. A done thread has no open questions in practice (closing requires them resolved); one that has one anyway, from another writer, can still be answered.
+
+The answer is written as a `resolve` event with `by: "user"`, and then sent into the session as a user message, so it starts a turn (or, mid-turn, is steered into the running one like typed input):
+
+```
+[ledger answer] My answer to q4 on thread t3 "Live rebuild and swap":
+> Delete Live-old-v5.caissaref?
+Delete it
+(Recorded in the ledger as resolved by /optchat answer; no ledger resolve needed. Act on it.)
+```
+
+The prompt tells the agent such a message is already resolved, and that an answer typed in plain chat still needs `ledger resolve` from it. A `resolve` from the tool on a question that already has an answer is harmless: it changes nothing and says who answered and what, instead of failing.
 
 ## What attaches later
 
@@ -67,4 +88,4 @@ Not in this step, but the format is meant for them:
 
 - **Quiet subagent reports.** Today every report starts a turn. With threads in place, a report on a thread could update the ledger and stay out of the chat unless it finishes the thread or raises a question; the user-facing message would be generated from the thread instead. The `run` events already carry what that needs.
 - **Thread tags on memory messages.** Messages could carry the thread id they belong to (in the log entry, not the text), so the view or the browser can filter by thread and a thread can link to the messages that moved it.
-- **A local web board.** A separate process reads `state.json` and watches `events.jsonl` (append-only, one event per line, so a tail is enough) and shows the threads by status: running, needs you, in review, done. Answering a question there either appends a `resolve` event (taking `ledger.sock` the way OptChat does: listen on that socket path while appending, and treat "address in use" with a live holder as busy; a socket file nobody answers on is only taken for a dead holder's after a few tries, since a live one binds a moment before it listens) or, to also start a turn, sends the answer through Pi's RPC mode as a user message and lets the agent resolve the question itself. `by: "user"` marks what the user did on the board.
+- **A local web board.** A separate process reads `state.json` and watches `events.jsonl` (append-only, one event per line, so a tail is enough) and shows the threads by status: running, needs you, in review, done. Answering a question there either appends a `resolve` event with `by: "user"` (taking `ledger.sock` the way OptChat does: listen on that socket path while appending, and treat "address in use" with a live holder as busy; a socket file nobody answers on is only taken for a dead holder's after a few tries, since a live one binds a moment before it listens) or, to also start a turn, sends the answer through Pi's RPC mode as a user message and lets the agent resolve the question itself. `by: "user"` marks what the user did on the board.

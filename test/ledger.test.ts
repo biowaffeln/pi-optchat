@@ -38,7 +38,7 @@ test('a thread is created, moved, asked, linked, noted and closed; the log and s
   const resolved = await ledger.apply({ type: 'resolve', question: 'q1', answer: 'yes' });
   assert.equal(resolved.questions[0].answer, 'yes');
   assert.deepEqual(resolved.links, [{ ref: 'https://github.com/x/y/pull/117', label: 'PR #117' }], 'one link per ref, the label updated');
-  await assert.rejects(ledger.apply({ type: 'resolve', question: 'q1', answer: 'no' }), /already answered: yes/);
+  await assert.rejects(ledger.apply({ type: 'resolve', question: 'q1', answer: 'no' }), /already answered by the agent: yes/);
   await assert.rejects(ledger.apply({ type: 'note', thread: 't9', text: 'x' }), /No ledger thread t9/);
   await assert.rejects(ledger.apply({ type: 'note', thread: 't1', text: '  ' }), /The note is required/);
   const closed = await ledger.apply({ type: 'close', thread: 't1', note: 'swapped' });

@@ -17,7 +17,7 @@ import { registerNoteRenderer, registerReportRenderer, type NoteDetails, type Re
 import { memoryTools, result, searchTool } from './tools.ts';
 import { askPeer, livePeers, logNotes, notePeer, noteReceipt, notesText, peekNotes, peersText, publishTurn, publishView, turnLines, type Note } from './peers.ts';
 import { Children, loadedBuiltins, MAIN_TASKS, modelsTool, refreshContextFiles } from './agents.ts';
-import { Ledger, ledgerBlock, ledgerReport, ledgerTool, recordRun } from './ledger.ts';
+import { answerChoice, answerList, answerMessage, findAnswer, Ledger, ledgerBlock, ledgerReport, ledgerTool, pendingLine, pendingQuestions, recordRun, type Pending } from './ledger.ts';
 import { isActiveRun, type RunInfo } from './runs.ts';
 import { exportBrowser } from './browser.ts';
 import { Inbox } from './inbox.ts';
@@ -824,6 +824,7 @@ export default function optchat(pi: ExtensionAPI) {
       ctx.ui.notify(ledgerReport(a.ledger.state(), { all: action === 'ledger all' }), 'info');
       return;
     }
+    if (action === 'answer' || action.startsWith('answer ')) return answer(action.slice('answer'.length).trim(), ctx);
     if (action === 'model') return pickModel(ctx, 'compactor');
     if (action === 'agents model') return pickModel(ctx, 'subagent');
     if (action === 'agents' || action === 'usage' || action === 'activity') return inspect(ctx, action);
@@ -839,7 +840,39 @@ export default function optchat(pi: ExtensionAPI) {
       if (ctx.hasUI) execFile(isWindows ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open', [file], error => { if (error && (!isWindows || error.code === 'ENOENT')) ctx.ui.notify(`Open ${file}`, 'info'); });
       ctx.ui.notify(file, 'info'); return;
     }
-    if (action) throw new Error('Use /optchat [profile|settings|model|agents|usage|activity|ledger|instructions|browse|import|undo|forget folder].');
+    if (action) throw new Error('Use /optchat [profile|settings|model|agents|usage|activity|ledger|answer|instructions|browse|import|undo|forget folder].');
+  };
+  /** /optchat answer: records the user's answer to an open ledger question, then sends it to the agent as a user message that
+   * names the thread and quotes the question, starting a turn (or steering into the running one, as typed input does). */
+  const answer = async (args: string, ctx: ExtensionCommandContext) => {
+    const a = required();
+    let chosen: Pending & { answer: string };
+    if (args) chosen = findAnswer(a.ledger.state(), args);
+    else {
+      const state = a.ledger.state(), pending = pendingQuestions(state);
+      // RPC hosts have a UI, but a dialog there can hang the host, so only the TUI gets a picker; the rest get the commands.
+      if (!pending.length || ctx.mode !== 'tui') { ctx.ui.notify(answerList(state), 'info'); return; }
+      let picked = pending[0];
+      if (pending.length > 1) {
+        const labels = pending.map(p => pendingLine(p).split('\n').slice(0, 2).map(l => l.trim()).join(' — ').replace(/\s+/g, ' '));
+        const label = await ctx.ui.select(`Open questions (${pending.length})`, labels);
+        if (label === undefined) return;
+        picked = pending[labels.indexOf(label)];
+      }
+      const { thread, question: q } = picked, title = `${thread.id} · ${q.id}: ${q.text.replace(/\s+/g, ' ')}`;
+      let text: string | undefined;
+      if (q.options?.length) {
+        const other = 'Another answer…', labels = q.options.map((o, i) => `${i + 1}. ${o}${o === q.recommendation ? ' (recommended)' : ''}`);
+        const label = await ctx.ui.select(`${title}${q.recommendation ? ` (rec: ${q.recommendation})` : ''}`, [...labels, other]);
+        if (label === undefined) return;
+        text = label === other ? await ctx.ui.input(title, q.recommendation) : q.options[labels.indexOf(label)];
+      } else text = await ctx.ui.input(title, q.recommendation ? `rec: ${q.recommendation}` : 'Your answer');
+      if (!text?.trim()) return;
+      chosen = { thread, question: q, answer: answerChoice(q, text) };
+    }
+    const thread = await a.ledger.apply({ type: 'resolve', question: chosen.question.id, answer: chosen.answer }, 'user');
+    pi.sendUserMessage(answerMessage(thread, chosen.question, chosen.answer), { deliverAs: 'steer', expandPromptTemplates: false });
+    ctx.ui.notify(`Recorded your answer to ${chosen.question.id} on ${thread.id}; the agent has it${ctx.isIdle() ? '' : ' at its next step'}.`, 'info');
   };
   /** Takes back the user's last message and the reply to it (src/undo.ts), and puts the message back in the editor. */
   const undo = async (ctx: ExtensionCommandContext) => {
@@ -907,7 +940,7 @@ export default function optchat(pi: ExtensionAPI) {
     handler: async (_args, ctx) => { try { await undo(ctx); } catch (error) { ctx.ui.notify(errorText(error), 'error'); } },
   });
   pi.registerCommand('optchat', { description: 'OptChat profiles, settings, models, agents, ledger, instructions, memory browser, and imports',
-    getArgumentCompletions: prefix => ['profile', 'settings', 'model', 'agents', 'agents model', 'usage', 'activity', 'ledger', 'ledger all', 'instructions', 'browse', 'merge', 'import', 'undo', 'forget folder'].filter(s => s.startsWith(prefix)).map(value => ({ value, label: value })),
+    getArgumentCompletions: prefix => ['profile', 'settings', 'model', 'agents', 'agents model', 'usage', 'activity', 'ledger', 'ledger all', 'answer', 'instructions', 'browse', 'merge', 'import', 'undo', 'forget folder'].filter(s => s.startsWith(prefix)).map(value => ({ value, label: value })),
     handler: async (args, ctx) => { try { await command(args, ctx); } catch (error) { ctx.ui.notify(errorText(error), 'error'); } },
   });
 }
