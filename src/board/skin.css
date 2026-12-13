@@ -1,0 +1,20 @@
+/* The board's only styling, deliberately plain: enough to read the loop, nothing more. A chosen look replaces this file. */
+body { font: 14px/1.4 system-ui, sans-serif; margin: 0; color: CanvasText; background: Canvas; color-scheme: light dark; }
+.bar { display: flex; gap: 1rem; align-items: baseline; padding: .5rem 1rem; border-bottom: 1px solid GrayText; }
+.bar h1 { font-size: 1rem; margin: 0; }
+.bar p { margin: 0; color: GrayText; }
+.layout { display: flex; align-items: flex-start; }
+.board { display: grid; grid-template-columns: repeat(4, minmax(10rem, 1fr)); gap: 1rem; padding: 1rem; flex: 1; }
+.column h2 { font-size: .9rem; margin: 0 0 .5rem; }
+.cards { list-style: none; margin: 0; padding: 0; display: grid; gap: .5rem; }
+.card-open { all: unset; display: block; width: 100%; box-sizing: border-box; padding: .5rem; border: 1px solid GrayText; border-radius: 4px; cursor: pointer; }
+.card[aria-current] .card-open { outline: 2px solid Highlight; }
+.card-meta { display: block; color: GrayText; font-size: .85em; }
+.detail { width: 32rem; max-height: calc(100vh - 3rem); overflow: auto; padding: 1rem; border-left: 1px solid GrayText; box-sizing: border-box; position: sticky; top: 0; }
+.detail h3 { font-size: .85rem; margin: 1rem 0 .25rem; }
+.question { border: 1px solid GrayText; padding: .5rem; margin-bottom: .5rem; }
+.question textarea, .message textarea { display: block; width: 100%; box-sizing: border-box; }
+.options { display: flex; flex-wrap: wrap; gap: .25rem; margin: .25rem 0; }
+.log-list { padding-left: 1rem; color: GrayText; }
+[data-state="interrupted"], [data-state="void"] { color: GrayText; }
+body[data-connection="reconnecting"] .bar { background: Mark; }

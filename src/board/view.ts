@@ -1,0 +1,35 @@
+import { openQuestions, pidAlive, seenRun, waited, type LedgerState, type Thread } from '../ledger.ts';
+import { itemState, type Item } from './outbox.ts';
+
+// What GET /api/state returns (docs/board.md): the ledger as the page needs it, with runs checked for dead sessions, waits
+// worked out, and the board's own answers and messages per thread. Pure, so the page and tests see the same shape.
+
+export type Column = 'running' | 'needs-you' | 'in-review' | 'done';
+export interface Session { id: string; pid?: number; cwd?: string; created?: string; working?: boolean }
+
+/** A thread with an open question needs the user whatever its status says; parked threads sit with the done ones. */
+export function column(thread: Thread): Column {
+  if (thread.status === 'needs-user' || openQuestions(thread).length) return 'needs-you';
+  if (thread.status === 'in-review') return 'in-review';
+  if (thread.status === 'running') return 'running';
+  return 'done';
+}
+
+export function boardView(profile: string, state: LedgerState, outbox: Item[], sessions: Session[], { now = new Date(), alive = pidAlive }: { now?: Date; alive?: (pid: number) => boolean } = {}) {
+  const live = new Set(sessions.map(s => s.id));
+  return {
+    profile, now: now.toISOString(), sessions,
+    threads: state.threads.map(t => ({
+      id: t.id, title: t.title, status: t.status, column: column(t), ...t.cwd && { cwd: t.cwd }, created: t.created, updated: t.updated,
+      questions: t.questions.map(q => ({ ...q, options: q.options ?? [], ...!q.answered && { waiting: waited(q.asked, now) } })),
+      runs: t.runs.map(r => seenRun(r, alive)),
+      links: t.links, log: t.log,
+      outbox: outbox.filter(i => i.thread === t.id).map(i => ({
+        id: i.id, kind: i.kind, at: i.at, state: itemState(i), ...i.question && { question: i.question },
+        ...i.kind === 'answer' ? { answer: i.answer } : { text: i.text },
+        ...i.to && { to: i.to, toLive: live.has(i.to) }, ...i.claims.length && { by: i.claims.at(-1)!.branch }, ...i.void && { reason: i.void },
+      })),
+    })),
+  };
+}
+export type BoardView = ReturnType<typeof boardView>;

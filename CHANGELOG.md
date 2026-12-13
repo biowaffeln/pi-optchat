@@ -11,6 +11,9 @@ Pi shows the entries newer than the version you last saw on its next launch afte
 - `/optchat answer` answers an open ledger question directly: it records the answer as the user's and sends it to the agent
   naming the thread and quoting the question. Open questions show the command that answers them.
 - Profile and ledger locks no longer fail now and then when several Pi processes take them at once.
+- `/optchat board` serves a local web board of the ledger at `http://127.0.0.1:4590/`: threads by status, live, with their
+  questions, agents, links and log. Answering a question there records it as yours and delivers it into a session on the
+  profile exactly once, also if no session is open yet. Plain page for now. See docs/board.md.
 
 ## [0.11.6] - 2026-11-30
 

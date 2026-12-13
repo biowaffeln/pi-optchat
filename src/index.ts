@@ -35,6 +35,7 @@ import { showModelPicker, showSettings } from './settings-page.ts';
 import { showMenu } from './menu.ts';
 import { ALWAYS, canonical, folderEntry, folderItem, forgetFolder, setFolder, shortFolder } from './folders.ts';
 import { planUndo, writeUndo } from './undo.ts';
+import { BoardSession } from './board/server.ts';
 
 const binding = 'optchat.profile';
 const toggle = (prompt: string, line: string, on: boolean, after: string) => on === prompt.includes(line) ? prompt : on ? prompt.replace(after, after + line) : prompt.replace(line, '');
@@ -46,7 +47,7 @@ const promptFor = (prompt: string, { previousExchange, memorySearch }: ProfileCo
 interface Branch { dir: string; info: BranchInfo; release: () => Promise<void>; setStatus: (status: Record<string, unknown>) => void;
   merged: number; seen: number; length: number; changed: number }
 interface Active { name: string; session: string; dir: string; config: ProfileConfig; memory: Memory; inbox: Inbox; children: Children; usage: UsageLedger;
-  branch: Branch; compress: Compressor; ledger: Ledger }
+  branch: Branch; compress: Compressor; ledger: Ledger; board?: BoardSession }
 /** How often an open session checks whether it has been idle long enough to merge. OPTCHAT_IDLE_MS (milliseconds) overrides
  * the Merge when idle setting, for tests. */
 const idleMs = (config: ProfileConfig) => process.env.OPTCHAT_IDLE_MS ? Number(process.env.OPTCHAT_IDLE_MS) : config.idleMergeMinutes * 60_000;
@@ -218,7 +219,7 @@ export default function optchat(pi: ExtensionAPI) {
     try {
       await recovery;
       // The runs close() stopped or cut off are recorded on their threads before Pi may exit.
-      await old.children.close(); await old.ledger.settle(); flush();
+      await old.board?.close(); await old.children.close(); await old.ledger.settle(); flush();
       if (!pendingImport(old.dir)) {
         old.inbox.recover(old.memory);
         // Reports this session never got to deliver go into its memory as they are, so the trunk has them: the next session
@@ -383,6 +384,13 @@ export default function optchat(pi: ExtensionAPI) {
       // Only an interactive Pi picks cut-off subagents up: a one-shot headless run would stop them again as it exits.
       if (!pendingImport(dir) && ctx.mode === 'tui') recovery = children.resumeCutOff().catch(error => ctx.ui.notify(`Resuming subagents: ${errorText(error)}`, 'error'));
       setImmediate(() => { if (active?.memory === memory && !pendingImport(dir)) for (const r of queuedReports) sendReport(r); });
+      // The board (docs/board.md): answers sent from the browser reach this session through the outbox, and this session
+      // serves the board while it is on and no other session does.
+      const a = active;
+      a.board = new BoardSession(dir, { branch: started.info.id, warn: text => ctx.ui.notify(text, 'warning'),
+        deliver: text => pi.sendUserMessage(text, { deliverAs: 'steer', expandPromptTemplates: false }),
+        has: text => a.memory.root.some(e => e.kind === 'user' && e.text === text),
+        ready: () => active === a && !stopping && !importing && !undoing && !pendingImport(dir) }).start();
     } catch (error) {
       untitle?.(); untitle = undefined; title.clear();
       clearInterval(idleTimer); idleTimer = undefined;
@@ -825,6 +833,13 @@ export default function optchat(pi: ExtensionAPI) {
       return;
     }
     if (action === 'answer' || action.startsWith('answer ')) return answer(action.slice('answer'.length).trim(), ctx);
+    if (action === 'board' || action.startsWith('board ')) {
+      const a = required();
+      if (!a.board) throw new Error('The board is not ready yet; try again in a moment.');
+      const { text, url } = await a.board.command(action.slice('board'.length).trim());
+      if (url && ctx.mode === 'tui') execFile(isWindows ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open', [url], () => {});
+      ctx.ui.notify(text, 'info'); return;
+    }
     if (action === 'model') return pickModel(ctx, 'compactor');
     if (action === 'agents model') return pickModel(ctx, 'subagent');
     if (action === 'agents' || action === 'usage' || action === 'activity') return inspect(ctx, action);
@@ -840,7 +855,7 @@ export default function optchat(pi: ExtensionAPI) {
       if (ctx.hasUI) execFile(isWindows ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open', [file], error => { if (error && (!isWindows || error.code === 'ENOENT')) ctx.ui.notify(`Open ${file}`, 'info'); });
       ctx.ui.notify(file, 'info'); return;
     }
-    if (action) throw new Error('Use /optchat [profile|settings|model|agents|usage|activity|ledger|answer|instructions|browse|import|undo|forget folder].');
+    if (action) throw new Error('Use /optchat [profile|settings|model|agents|usage|activity|ledger|answer|board|instructions|browse|import|undo|forget folder].');
   };
   /** /optchat answer: records the user's answer to an open ledger question, then sends it to the agent as a user message that
    * names the thread and quotes the question, starting a turn (or steering into the running one, as typed input does). */
@@ -940,7 +955,7 @@ export default function optchat(pi: ExtensionAPI) {
     handler: async (_args, ctx) => { try { await undo(ctx); } catch (error) { ctx.ui.notify(errorText(error), 'error'); } },
   });
   pi.registerCommand('optchat', { description: 'OptChat profiles, settings, models, agents, ledger, instructions, memory browser, and imports',
-    getArgumentCompletions: prefix => ['profile', 'settings', 'model', 'agents', 'agents model', 'usage', 'activity', 'ledger', 'ledger all', 'answer', 'instructions', 'browse', 'merge', 'import', 'undo', 'forget folder'].filter(s => s.startsWith(prefix)).map(value => ({ value, label: value })),
+    getArgumentCompletions: prefix => ['profile', 'settings', 'model', 'agents', 'agents model', 'usage', 'activity', 'ledger', 'ledger all', 'answer', 'board', 'board stop', 'instructions', 'browse', 'merge', 'import', 'undo', 'forget folder'].filter(s => s.startsWith(prefix)).map(value => ({ value, label: value })),
     handler: async (args, ctx) => { try { await command(args, ctx); } catch (error) { ctx.ui.notify(errorText(error), 'error'); } },
   });
 }

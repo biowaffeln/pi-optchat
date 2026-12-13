@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="board-token" content="{{token}}">
+<title>OptChat board · {{profile}}</title>
+<link rel="stylesheet" href="/board/skin.css">
+<script type="module" src="/board/render.js"></script>
+</head>
+<body>
+<header class="bar">
+  <h1>OptChat board · <span data-slot="profile">{{profile}}</span></h1>
+  <p class="connection" data-slot="connection">Connecting…</p>
+  <p class="sessions" data-slot="sessions"></p>
+</header>
+<main class="layout">
+  <section class="board" aria-label="Threads">
+    <section class="column" data-column="running"><h2>Running <span class="count"></span></h2><ol class="cards"></ol></section>
+    <section class="column" data-column="needs-you"><h2>Needs you <span class="count"></span></h2><ol class="cards"></ol></section>
+    <section class="column" data-column="in-review"><h2>In review <span class="count"></span></h2><ol class="cards"></ol></section>
+    <section class="column" data-column="done"><h2>Done <span class="count"></span></h2><ol class="cards"></ol></section>
+  </section>
+  <aside class="detail" data-slot="detail" hidden></aside>
+</main>
+
+<template id="card">
+  <li class="card"><button type="button" class="card-open">
+    <span class="card-id"></span> <span class="card-title"></span>
+    <span class="card-meta"></span>
+  </button></li>
+</template>
+
+<template id="detail">
+  <article class="thread">
+    <header>
+      <p class="thread-id"></p>
+      <h2 class="thread-title"></h2>
+      <p class="thread-meta"></p>
+      <button type="button" class="thread-close" aria-label="Close">Close</button>
+    </header>
+    <section class="questions"><h3>Open questions</h3><div class="question-list"></div></section>
+    <section class="runs"><h3>Agents</h3><ul class="run-list"></ul></section>
+    <section class="links"><h3>Links</h3><ul class="link-list"></ul></section>
+    <section class="outbox"><h3>Sent from the board</h3><ul class="outbox-list"></ul></section>
+    <section class="log"><h3>Activity</h3><ol class="log-list"></ol></section>
+    <form class="message">
+      <label>Message to this thread's session <textarea name="text" rows="2"></textarea></label>
+      <button type="submit">Send</button>
+      <p class="form-status" role="status"></p>
+    </form>
+  </article>
+</template>
+
+<template id="question">
+  <form class="question">
+    <p class="question-text"></p>
+    <p class="question-meta"></p>
+    <div class="options"></div>
+    <label>Another answer <textarea name="answer" rows="2"></textarea></label>
+    <button type="submit">Answer</button>
+    <p class="form-status" role="status"></p>
+  </form>
+</template>
+</body>
+</html>
