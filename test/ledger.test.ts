@@ -13,7 +13,9 @@ import { cachePayload } from '../src/cache.ts';
 import { buildContext } from '../src/transcript.ts';
 import { emptyUsage } from '../src/usage.ts';
 import { LEDGER_DOC, MASTER } from '../src/prompts.ts';
+import { lockPath } from '../src/locks.ts';
 import type { RunInfo } from '../src/runs.ts';
+import { machineId } from '../src/machine.ts';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 
 const clock = (start = Date.parse('2026-12-09T10:00:00Z')) => { let t = start; return () => new Date(t += 60_000); };
@@ -135,7 +137,7 @@ test('the status block rides in the uncached status message, and the prompt tell
   assert.deepEqual(output.messages[0].content.at(-1), { type: 'text', text: 'hi', cache_control: { type: 'ephemeral' } }, 'the turn\'s mark sits on the input before it');
   const afterTool = buildContext([user], [user, call, toolResult], view, 'prompt', [], block);
   assert.ok(!afterTool.some(m => m.role === 'user' && JSON.stringify(m.content).includes(LEDGER_HEAD)), 'not repeated after a tool result');
-  assert.match(LEDGER_DOC, /ledger list and\nledger show read the ledger as it is now/);
+  assert.match(LEDGER_DOC, /gone from your context after your first\s+tool call in a turn[^]*use ledger list and ledger\s+show, which read the ledger as it is now/);
   assert.match(LEDGER_DOC, /the questions still open on the threads it is about/);
   assert.doesNotMatch(LEDGER_DOC, /every\s+thread that is not done/, 'the block can be cut short');
   assert.match(MASTER, /what the ledger holds/);
@@ -230,6 +232,7 @@ test('a thread records its runs failing, pausing, being stopped and being cut of
   await ledger.settle();
   assert.equal(ledger.thread('t1')?.runs.find(r => r.id === paused)?.state, 'paused');
   assert.equal(ledger.thread('t1')?.runs.find(r => r.id === paused)?.pid, process.pid, 'recorded with the process whose session runs it');
+  assert.equal(ledger.thread('t1')?.runs.find(r => r.id === paused)?.machine, machineId(), 'and the machine that process runs on');
   await children.stop(paused);
   await until(() => children.history.records.get(paused)?.state === 'stopped');
   await children.close(); await ledger.settle(); await memory.close();
@@ -316,4 +319,91 @@ test('require with no thread never reads the log; state.events counts lines, ski
   await other.apply({ type: 'note', thread: 't1', text: 'two' });
   const lines = readFileSync(other.log, 'utf8').split('\n').filter(l => l.trim()).length;
   assert.equal(other.state().events, lines); assert.equal(JSON.parse(readFileSync(other.snapshot, 'utf8')).events, lines);
+});
+
+test('a run another machine records is not judged by this machine\'s processes; one recorded without a machine is taken as this machine\'s', async () => {
+  const dir = profile(), ledger = new Ledger(dir), dead = 2 ** 22 + 12345;
+  assert.equal(pidAlive(dead), false);
+  assert.equal(seenRun({ id: 'x', state: 'running', started: '', pid: dead, machine: 'linux:another-box' }).state, 'running', 'its pid means nothing here');
+  assert.equal(seenRun({ id: 'x', state: 'paused', started: '', pid: dead, machine: 'linux:another-box' }).state, 'paused');
+  assert.equal(seenRun({ id: 'x', state: 'running', started: '', pid: dead, machine: machineId() }).state, 'interrupted', 'this machine\'s dead pid is gone');
+  assert.equal(seenRun({ id: 'x', state: 'running', started: '', pid: dead }).state, 'interrupted', 'an older event with no machine is this machine\'s');
+  await ledger.apply({ type: 'create', title: 'Shared' });
+  await ledger.apply({ type: 'run', thread: 't1', run: 'r1', state: 'running', pid: dead, machine: 'linux:another-box' }, 'optchat');
+  assert.equal(ledger.thread('t1')?.runs[0].machine, 'linux:another-box');
+  assert.match(ledgerBlock(ledger.state())!, /agents: r1 running/, 'a live run on another host stays live in the block');
+  // The same run picked up here (a resume) is this machine's from then on.
+  await ledger.apply({ type: 'run', thread: 't1', run: 'r1', state: 'running', pid: dead }, 'optchat');
+  assert.equal(ledger.thread('t1')?.runs[0].machine, undefined);
+  assert.match(ledgerBlock(ledger.state())!, /r1 interrupted \(its session is gone\)/);
+  // recordRun stamps this machine.
+  recordRun(ledger, { id: 'r2', state: 'running', thread: 't1' }, () => assert.fail('no warning'));
+  await ledger.settle();
+  assert.deepEqual(ledger.thread('t1')?.runs.find(r => r.id === 'r2'), { id: 'r2', state: 'running', started: ledger.thread('t1')!.runs.find(r => r.id === 'r2')!.started, pid: process.pid, machine: machineId() });
+});
+
+test('the status block puts threads with open questions first and names them in the overflow line, whatever their status', async () => {
+  const dir = profile(), ledger = new Ledger(dir, clock());
+  for (let i = 1; i <= 30; i++) await ledger.apply({ type: 'create', title: `Thread number ${i} ${'with a long title '.repeat(5)}` });
+  // t1 is the oldest and still says running: by status and date alone it would come last and be cut.
+  await ledger.apply({ type: 'ask', thread: 't1', text: 'Merge it?' });
+  for (let i = 2; i <= 30; i++) await ledger.apply({ type: 'note', thread: `t${i}`, text: 'moved' });
+  const first = ledgerBlock(ledger.state())!.split('\n')[1];
+  assert.match(first, /^t1 · running/, 'a thread waiting on the user leads even when its status was not set to needs-user');
+  // Many waiting threads: the ones that don't fit still say they wait on the user.
+  for (let i = 2; i <= 30; i++) await ledger.apply({ type: 'ask', thread: `t${i}`, text: `Question ${i} ${'long '.repeat(20)}` });
+  const block = ledgerBlock(ledger.state())!, overflow = block.split('\n').at(-1)!;
+  assert.match(overflow, /^\+\d+ more open: /);
+  assert.match(overflow, /t\d+ \(running, 1 open question\)/, 'never reduced to "(running)" while a question waits');
+  assert.doesNotMatch(overflow, /t\d+ \(running\)/);
+});
+
+test('a nested agent that names a thread in its spawn anyway does not put its child on the main agent\'s thread', async () => {
+  const dir = profile(), runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models.json'), refreshOnCreate: false });
+  runtime.registerProvider('optchat-test', {
+    baseUrl: 'https://invalid.local', apiKey: 'synthetic', api: 'openai-completions',
+    models: [{ id: 'child', name: 'Synthetic child', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 1000 }],
+    streamSimple(m, context) {
+      const delegating = JSON.stringify(context.messages.filter(x => x.role === 'user')).includes('delegate') && !context.messages.some(x => x.role === 'toolResult');
+      const message: AssistantMessage = { role: 'assistant', api: m.api, provider: m.provider, model: m.id, timestamp: Date.now(), usage: emptyUsage(), stopReason: delegating ? 'toolUse' : 'stop',
+        content: delegating ? [{ type: 'toolCall', id: 'spawn-1', name: 'spawn', arguments: { tasks: [{ task: 'grandchild', thread: 't1' }] } }] : [{ type: 'text', text: 'done' }] };
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => { stream.push({ type: 'done', reason: delegating ? 'toolUse' : 'stop', message }); stream.end(); });
+      return stream;
+    },
+  });
+  const ledger = new Ledger(dir), recorded: Pick<RunInfo, 'id' | 'thread'>[] = [];
+  await ledger.apply({ type: 'create', title: 'Work' });
+  const memory = new Memory(join(dir, 'memory'), async input => input.source.slice(0, 100), () => {});
+  const children = new Children(memory, new ModelRegistry(runtime), () => ({ provider: 'optchat-test', model: 'child', thinking: 'minimal' }), () => '', async () => {}, () => {}, join(dir, 'branch'),
+    { settings: () => ({ subagentLevels: 2, maxAgents: 4 }), onRun: info => { recorded.push({ id: info.id, thread: info.thread }); recordRun(ledger, info, () => {}); },
+      createSession: options => createAgentSession({ ...options, modelRuntime: runtime }) });
+  try {
+    const [boss] = await children.spawn([{ task: 'delegate', thread: 't1' }], dir);
+    await until(() => !children.active);
+    await ledger.settle();
+    const nested = [...children.history.records.values()].filter(r => r.parentId === boss);
+    assert.equal(nested.length, 1, 'the nested spawn ran');
+    assert.equal(nested[0].thread, undefined, 'its thread was dropped');
+    assert.deepEqual(ledger.thread('t1')!.runs.map(r => r.id), [boss], 'only the main agent\'s run is on the thread');
+    assert.ok(recorded.every(r => r.id === boss));
+  } finally { await children.close(); await memory.close(); }
+});
+
+test('processes recovering a dead holder\'s lock at once: one takes it, the rest are told it is busy, none fails', { timeout: 60_000 }, async () => {
+  const fixture = (name: string) => new URL(`./fixtures/${name}`, import.meta.url).pathname;
+  const message = (child: ReturnType<typeof forkProcess>) => new Promise<string>(done => child.once('message', m => done(String(m))));
+  for (let round = 0; round < 12; round++) {
+    const path = lockPath(profile(), 'ledger');
+    const holder = forkProcess(fixture('hold-lock.ts'), [path], { execArgv: ['--import', 'tsx'], stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+    assert.equal(await message(holder), 'held');
+    holder.kill('SIGKILL'); await new Promise(r => holder.once('exit', r));
+    const racers = Array.from({ length: 8 }, () => forkProcess(fixture('race-lock.ts'), [path], { execArgv: ['--import', 'tsx'], stdio: ['ignore', 'ignore', 'inherit', 'ipc'] }));
+    try {
+      await Promise.all(racers.map(message));
+      const results = await Promise.all(racers.map(r => { const m = message(r); r.send('go'); return m; }));
+      assert.deepEqual(results.filter(r => r !== 'held' && r !== 'busy'), [], 'no racer fails with a raw error');
+      assert.ok(results.filter(r => r === 'held').length <= 1, `one holder at most: ${results.join(', ')}`);
+    } finally { for (const r of racers) r.kill('SIGKILL'); }
+  }
 });

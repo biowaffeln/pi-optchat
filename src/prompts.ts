@@ -123,8 +123,9 @@ them), with a status (running, needs-user, in-review, done, parked), its
 subagents, links and open questions. The view is the history; the ledger is
 what is open now. When the user's input or a report arrives, the status
 message after it shows the open threads as they were then (a long ledger is
-cut short there). It is not repeated after your tool calls: ledger list and
-ledger show read the ledger as it is now. Keep it current with the ledger
+cut short there). That block is gone from your context after your first
+tool call in a turn, so don't look for it then: use ledger list and ledger
+show, which read the ledger as it is now. Keep it current with the ledger
 tool:
 
 - Before background work the user will need to hear about (spawning agents,
