@@ -48,6 +48,19 @@ export function holder(path: string, timeout = 1500) {
   });
 }
 
+/** A socket path someone else is on. macOS sometimes says EEXIST instead of EADDRINUSE when two processes bind at once. */
+const inUse = (error: unknown) => error instanceof Error && 'code' in error && (error.code === 'EADDRINUSE' || error.code === 'EEXIST');
+/** Whether the socket at `path` is left over from a dead process: nothing listens on it, asked a few times. A live process binds
+ * its socket a moment before it listens, and a connection in that moment is refused, so one refusal proves nothing: taking that
+ * file for a dead one's and removing it would give two processes the lock. */
+async function abandoned(path: string) {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if (attempt) await sleep(15 * attempt);
+    if (await holder(path) !== undefined) return false;
+  }
+  return true;
+}
+
 /** Takes the lock at `path` or throws LockBusy naming its holder. Anyone asking gets `describe()`'s answer. Returns the release. */
 export async function takeLock(path: string, describe: () => string) {
   if (Buffer.byteLength(path) > LIMIT) throw new Error(`Lock path is ${Buffer.byteLength(path)} bytes, over this system's limit of ${LIMIT}. Set OPTCHAT_HOME to a shorter directory: ${path}`);
@@ -59,23 +72,34 @@ export async function takeLock(path: string, describe: () => string) {
   });
   try { await listen(); }
   catch (error) {
-    if (!(error instanceof Error) || !('code' in error) || error.code !== 'EADDRINUSE') throw error;
+    if (!inUse(error)) throw error;
     const before = existing(path);
     if (!before) throw new LockBusy('a process that just let go; try again');
-    const owner = await holder(path);
-    if (owner !== undefined) throw new LockBusy(owner);
+    if (!await abandoned(path)) throw new LockBusy(await holder(path) ?? 'a process that just let go; try again');
     // Nothing answered, so the socket file is left over from a dead process. Remove it only if it is still the same file.
     if (before !== 'pipe') {
       let now; try { now = statSync(path); } catch { now = undefined; }
       // An inode number alone can be reused at once (ext4), so the file's device and birth time must match too.
       if (now && (now.ino !== before.ino || now.dev !== before.dev || now.birthtimeMs !== before.birthtimeMs || now.ctimeMs !== before.ctimeMs)) throw new LockBusy('a process that just took it');
-      if (now) unlinkSync(path);
+      // Another process recovering the same dead lock may unlink it first: then it is that process's to take.
+      if (now) {
+        try { unlinkSync(path); }
+        catch (error) { if (error instanceof Error && 'code' in error && error.code === 'ENOENT') throw new LockBusy('a process that just took it'); throw error; }
+      }
     }
     // Another process can bind between our unlink and listen; it holds the lock now.
     try { await listen(); }
-    catch (again) { if (again instanceof Error && 'code' in again && again.code === 'EADDRINUSE') throw new LockBusy('a process that just took it'); throw again; }
+    catch (again) { if (inUse(again)) throw new LockBusy('a process that just took it'); throw again; }
   }
-  if (!isWindows) { try { chmodSync(path, 0o600); } catch (error) { server.close(); throw error; } }
+  if (!isWindows) {
+    try { chmodSync(path, 0o600); }
+    catch (error) {
+      server.close();
+      // The file went away under us: a process took it for a dead one's. Whoever binds the path next holds the lock.
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') throw new LockBusy('a process that just took it');
+      throw error;
+    }
+  }
   let released: Promise<void> | undefined;
   return () => released ??= new Promise<void>(done => server.close(() => done()));
 }

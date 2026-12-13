@@ -1,5 +1,5 @@
 import { isView } from './memory.ts';
-import { AT_WORK } from './prompts.ts';
+import { STATUS } from './prompts.ts';
 
 export function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -26,7 +26,7 @@ const LIMIT = 4;
 
 /** The status line's own message, in Pi's context and in Anthropic's payload alike. */
 export const isAtWork = (message: unknown) => record(message) && message.role === 'user' && Array.isArray(message.content) && message.content.length === 1
-  && record(message.content[0]) && typeof message.content[0].text === 'string' && message.content[0].text.startsWith(AT_WORK);
+  && record(message.content[0]) && typeof message.content[0].text === 'string' && message.content[0].text.startsWith(STATUS);
 function lastBlock(message: Record<string, unknown>) {
   if (typeof message.content === 'string') message.content = [{ type: 'text', text: message.content }];
   const block: unknown = Array.isArray(message.content) ? message.content.at(-1) : undefined;

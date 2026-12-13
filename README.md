@@ -91,6 +91,7 @@ A new session picks its profile in this order: the profile a resumed session is 
 | `/optchat agents model` | Subagent model and effort for this profile, picked the same way. |
 | `/optchat usage` | Token usage and cost estimates. |
 | `/optchat activity` | Memory gauge: view size, summaries catching up, running agents. |
+| `/optchat ledger` | Open threads: status, agents, links and open questions ([docs/ledger.md](docs/ledger.md)). `/optchat ledger all` adds the done ones. |
 | `/optchat instructions` | Edit this profile's `AGENTS.md`. |
 | `/optchat browse` | Open a readable snapshot of memory: the shape of what the model sees, summaries you can open down to the original messages, and search that shows where each message is folded. Run again to refresh. |
 | `/optchat merge` | Merge this session into the profile's shared memory now, without closing it, so a session you open next knows what this one said. Merging again later adds only what's new. Merged messages can't be taken back with `/undo`. |
@@ -254,6 +255,7 @@ Profile data lives in `~/.optchat/profiles/<name>/` (override the root with `OPT
 | `branches/<id>/` | One per session: where it started, its own messages, nodes and view, its recovery journals and its subagents' runs ([docs/branches.md](docs/branches.md#files)) |
 | `runs/` | Subagent sessions from before branches |
 | `usage.jsonl` | Usage ledger |
+| `ledger/` | Thread ledger: `events.jsonl` (append-only) and `state.json` ([docs/ledger.md](docs/ledger.md)) |
 | `memory.html` | Snapshot from `/optchat browse` |
 
 `~/.optchat/folders.json` maps folders to profiles (see [Profiles per folder](#profiles-per-folder)).

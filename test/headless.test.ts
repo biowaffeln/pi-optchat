@@ -9,6 +9,7 @@ import optchat from '../src/index.ts';
 import { createProfile, lastProfile, loadConfig, profilePath, rememberProfile, saveConfig } from '../src/profiles.ts';
 import { lockPath, takeLock } from '../src/locks.ts';
 import { textContent } from '../src/transcript.ts';
+import { Ledger, LEDGER_HEAD } from '../src/ledger.ts';
 import { emptyUsage } from '../src/usage.ts';
 import { removeDir } from './support.ts';
 
@@ -148,4 +149,24 @@ test('a requested profile that cannot open fails visibly and does not run withou
       } finally { await pi.close(); }
     }
   } finally { await unlock(); }
+});
+
+test('OptChat wires the ledger in: the status message carries it, /optchat ledger shows it, and a dead session\'s run reads as gone', async () => {
+  const ledger = new Ledger(profilePath('personal'));
+  await ledger.apply({ type: 'create', title: 'Wired thread' });
+  await ledger.apply({ type: 'ask', thread: 't1', text: 'Ship it?', recommendation: 'yes' });
+  await ledger.apply({ type: 'run', thread: 't1', run: 'deadbeef', state: 'running', pid: 2 ** 22 + 12345 }, 'optchat');
+  const pi = await headless('print', { flag: 'personal' });
+  try {
+    await pi.ask('Say OK');
+    assert.deepEqual(pi.errors, []);
+    const messages = JSON.parse(pi.sent[0]) as { role: string; content: unknown }[];
+    const status = JSON.stringify(messages.at(-1)?.content);
+    assert.ok(status.includes(LEDGER_HEAD), 'the last message is the status message with the ledger');
+    assert.match(status, /t1 · running · Wired thread/); assert.match(status, /open q1: Ship it\? \(rec: yes\)/);
+    assert.match(status, /deadbeef interrupted \(its session is gone\)/);
+    assert.match(pi.sent[0], /The ledger holds the open work/, 'the system prompt explains it');
+    await pi.ask('/optchat ledger');
+    assert.match(pi.notes.at(-1) ?? '', /Open threads \(1\):[^]*Wired thread/);
+  } finally { await pi.close(); }
 });

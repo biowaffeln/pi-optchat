@@ -22,6 +22,8 @@ export interface RunInfo {
   cutOff?: boolean;
   /** Spawn options, kept so a resumed run gets them again. Missing on runs saved before they existed: no role, all tools, memory on, no isolation. */
   role?: string; tools?: ToolSet; memory?: boolean;
+  /** The ledger thread (src/ledger.ts) the main agent's spawn attached it to; its state changes are recorded there. */
+  thread?: string;
   /** Set for isolation "worktree": the child's own worktree and branch. `cwd` is inside `worktree.path`. */
   worktree?: Worktree;
   /** `from` is missing on runs saved before senders were recorded. */
@@ -57,6 +59,7 @@ function isRun(value: unknown): value is RunInfo {
     && (value.report === undefined || typeof value.report === 'string')
     && (value.cutOff === undefined || typeof value.cutOff === 'boolean')
     && (value.role === undefined || typeof value.role === 'string')
+    && (value.thread === undefined || typeof value.thread === 'string')
     && (value.tools === undefined || TOOL_SETS.includes(value.tools as ToolSet))
     && (value.memory === undefined || typeof value.memory === 'boolean')
     && (value.worktree === undefined || record(value.worktree) && ['repo', 'path', 'branch', 'base'].every(k => typeof (value.worktree as Record<string, unknown>)[k] === 'string'))
@@ -73,6 +76,8 @@ export function sessionMessages(file: string): AgentMessage[] {
 export class RunHistory {
   readonly records = new Map<string, RunInfo>();
   readonly warnings: string[] = [];
+  /** Runs a crash or kill left active, marked interrupted while loading, so their owner can say so where else they are recorded (the ledger). */
+  readonly recovered: RunInfo[] = [];
   private readonly directory: string;
   constructor(profileDirectory: string) {
     this.directory = join(profileDirectory, 'runs');
@@ -92,7 +97,7 @@ export class RunHistory {
           transition(run, 'interrupted'); run.ended = Date.now();
           run.report = CUT_OFF;
           for (const g of run.guidance) if (g.state === 'queued') g.state = 'undelivered';
-          this.save(run);
+          this.save(run); this.recovered.push(run);
         }
       } catch { this.warnings.push(`Could not read run metadata: ${file}`); }
     }

@@ -85,8 +85,10 @@ export const modelsHint = ({ provider, model, thinking }: ModelChoice, roles: Ro
   const doc = rolesDoc(roles);
   return `Subagents run ${provider}/${model} at thinking ${thinking}: leave a task's model and thinking unset for that${doc ? ', or pick a role' : ''}. Set model or thinking yourself only when the user asks for it. A named model takes its id from models(), never from memory: your training may not know the newest ones, and a family without a version ("Opus", "GPT") means the newest one.${doc ? `\n\n${doc}` : ''}`;
 };
-/** Labels the line naming running agents, last in every main-agent request while any run (src/transcript.ts); never stored. */
-export const AT_WORK = '[OptChat status] Agents at work now: ';
+/** Labels OptChat's own status message, the last in a main-agent request with new input: agents at work, the ledger. Never stored. */
+export const STATUS = '[OptChat status]';
+/** Labels the line naming running agents in that message (src/transcript.ts). */
+export const AT_WORK = `${STATUS} Agents at work now: `;
 export const MASTER = `You are OptChat, an AI agent that works for one user in a single chat that
 never ends. Each turn starts with the view below, followed by the user's new
 message.
@@ -102,7 +104,7 @@ new turn. Never wait for one (no sleep, no polling): go on, or end your turn and
 tell the user what is running. The same goes for anything slow, such as CI or a deploy: don't sit
 polling it yourself at the end of a task, start a subagent to watch it, and
 move on. A message starting "[OptChat status]" is OptChat's own note on which
-subagents are running, not the user.`;
+subagents are running and what the ledger holds, not the user.`;
 /** How the other sessions on the profile show up, and the three tools that reach them. */
 export const PEERS_DOC = `Other Pi sessions can be open on this profile at the same time, each its own
 chat that merges into this shared memory when it closes or sits idle; a line
@@ -114,6 +116,34 @@ its next input. Use them when another session's work matters to yours (the
 same repository, a decision it made), not to chat. A message
 "[note from <id> (<cwd>)] ..." right after an input is such a note from another
 session, not the user's words; there is no reply to it unless it asks for one.`;
+/** How the main agent keeps the thread ledger (src/ledger.ts, docs/ledger.md). */
+export const LEDGER_DOC = `The ledger holds the open work, as threads: each a piece of work the user
+cares about that outlives a turn (a PR, a migration, a decision waiting on
+them), with a status (running, needs-user, in-review, done, parked), its
+subagents, links and open questions. The view is the history; the ledger is
+what is open now. When the user's input or a report arrives, the status
+message after it shows the open threads as they were then (a long ledger is
+cut short there). That block is gone from your context after your first
+tool call in a turn, so don't look for it then: use ledger list and ledger
+show, which read the ledger as it is now. Keep it current with the ledger
+tool:
+
+- Before background work the user will need to hear about (spawning agents,
+  watching CI), create a thread, or reuse the one for that work, and give its
+  id to each spawn task as thread. Those agents' starts and ends are recorded
+  on it by themselves.
+- As things move, set the status, add links (PRs, branches, files) and notes
+  for findings that change the plan. Every decision you need from the user is
+  a question (ask) with your recommendation and the options; once they answer,
+  or it no longer applies, resolve it. Close a thread when its work is done or
+  dropped; resolve its open questions first. A done thread takes no new
+  questions or agents until you set its status again.
+- The user often reads only your last message. When it follows background
+  work (a report, an agent finishing, a turn that started agents), end it with
+  the questions still open on the threads it is about, each with its id and
+  your recommendation (ledger list if the status message no longer shows
+  them), and say how many other questions wait elsewhere rather than
+  repeating them all.`;
 export const VIEW_DOC = `The view: the whole chat between OptChat and the user, oldest first, inside
 <chat> tags, as one-line summaries. Each line is
 

@@ -132,9 +132,10 @@ While any subagent runs, each new input to the main agent (your message, a repor
 It lists the id and the first words of each task, so the main agent knows what is still out without asking.
 
 - It is rebuilt each time and never stored.
-- It isn't repeated on the calls after a tool result within one turn, and nothing is sent while no agent runs.
+- It isn't repeated on the calls after a tool result within one turn, and nothing is sent while no agent runs and no ledger thread is open.
 - The main prompt says what the label means, so the model doesn't take it for the user.
 - It comes after the cached view and turn, with the turn's cache mark on the block before it, so it costs no cache.
+- The same message carries the [thread ledger](ledger.md) block when any thread is open, so it is sent then even with no agent running. A spawn task's `thread` records that run on a ledger thread.
 
 ## Talking to a running child
 
