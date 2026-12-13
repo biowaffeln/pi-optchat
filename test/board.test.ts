@@ -174,6 +174,7 @@ test('targets: the session that ran the thread\'s latest run, else one in its fo
   assert.deepEqual(target({ ...thread, runs: [] }, sessions), { to: 'folder', toPid: 44 });
   assert.deepEqual(target({ ...thread, runs: [], cwd: undefined }, sessions), { to: 'old', toPid: 33 });
   assert.deepEqual(target(thread, []), {});
+  assert.deepEqual(target({ ...thread, runs: [{ id: 'r3', state: 'running' as const, started: '', pid: 22, machine: 'elsewhere' }] }, sessions), { to: 'folder', toPid: 44 }, 'a PID from another computer is no match');
   assert.equal(column({ ...thread, status: 'running', questions: [{ id: 'q1', text: '?', asked: '' }] }), 'needs-you', 'an open question puts a thread in Needs you');
   assert.equal(column({ ...thread, status: 'parked' }), 'done');
 });

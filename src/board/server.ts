@@ -7,6 +7,7 @@ import { record } from '../cache.ts';
 import { listBranches, liveStatus } from '../branch.ts';
 import { Ledger, type Thread } from '../ledger.ts';
 import { atomicWrite } from '../store.ts';
+import { machineId } from '../machine.ts';
 import { BoardError, Mailbox, readOutbox, repair, submit, type MailboxOptions, type Request, type Target } from './outbox.ts';
 import { boardView, type Session } from './view.ts';
 
@@ -70,7 +71,8 @@ export async function liveSessions(profile: string): Promise<Session[]> {
 export function target(thread: Thread | undefined, sessions: Session[]): Target {
   if (!sessions.length) return {};
   const pick = (s: Session) => ({ to: s.id, ...s.pid && { toPid: s.pid } });
-  const latest = thread && [...thread.runs].reverse().find(r => r.pid !== undefined);
+  // A PID recorded on another computer names no session here.
+  const latest = thread && [...thread.runs].reverse().find(r => r.pid !== undefined && (r.machine === undefined || r.machine === machineId()));
   const owner = latest && sessions.find(s => s.pid === latest.pid);
   if (owner) return pick(owner);
   const here = thread?.cwd && sessions.find(s => s.cwd === thread.cwd);
