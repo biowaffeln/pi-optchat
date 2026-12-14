@@ -154,9 +154,8 @@ test('an answer recorded while no session is open is delivered when the next one
   try {
     await new Promise(r => setTimeout(r, 1500));
     assert.equal(second.sent.length, 0, 'the next session starts no turn: it was delivered already');
-    // Both sessions run in this test's process, so the first claim's PID still lives and stands. The case of a dead claimer
-    // whose message is in memory is test/board.test.ts's.
-    assert.equal(readOutbox(dir)[0].claims.length, 1);
+    // The first session logged it delivered once it was in its chat, so the second leaves it alone.
+    assert.equal(readOutbox(dir)[0].claims.length, 1); assert.ok(readOutbox(dir)[0].delivered);
   } finally { await second.close(); }
 });
 

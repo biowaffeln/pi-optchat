@@ -8,12 +8,10 @@ export type Column = 'running' | 'needs-you' | 'in-review' | 'done';
 export interface Session { id: string; pid?: number; cwd?: string; created?: string; working?: boolean }
 
 /** A needs-user thread whose questions the user has all answered since that status was set: its agent has the answer and owes
- * the next status, so the thread no longer waits on the user. Read from the log (the last status line, then a resolve after
- * it); a status line that fell off the capped log counts as older than any answer. */
+ * the next status, so the thread no longer waits on the user. From the fold, not the capped log, so it holds however much
+ * happened on the thread since. */
 export function awaitingAgent(thread: Thread) {
-  if (thread.status !== 'needs-user' || openQuestions(thread).length) return false;
-  const lastStatus = thread.log.findLastIndex(l => l.status !== undefined);
-  return thread.log.slice(lastStatus + 1).some(l => l.type === 'resolve');
+  return thread.status === 'needs-user' && !openQuestions(thread).length && thread.answeredSinceStatus === true;
 }
 
 /** A thread with an open question needs the user whatever its status says, and so does a needs-user one, until the user has
@@ -38,7 +36,7 @@ export function boardView(profile: string, state: LedgerState, outbox: Item[], s
       outbox: outbox.filter(i => i.thread === t.id).map(i => ({
         id: i.id, kind: i.kind, at: i.at, state: itemState(i, alive), ...i.question && { question: i.question },
         ...i.kind === 'answer' ? { answer: i.answer } : { text: i.text },
-        ...i.to && { to: i.to, toLive: live.has(i.to) }, ...i.deliveredBy ? { by: i.deliveredBy } : i.claims.length ? { by: i.claims.at(-1)!.branch } : {}, ...i.void && { reason: i.void },
+        ...i.to && { to: i.to, toLive: live.has(i.to) }, ...i.deliveredBy ? { by: i.deliveredBy } : i.claims.length ? { by: i.claims.at(-1)!.branch } : {}, ...i.void && { reason: i.void }, ...i.undeliverable && { reason: i.undeliverable },
       })),
     })),
   };

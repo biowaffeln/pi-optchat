@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { existsSync, rmSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { atomicWrite } from './store.ts';
 const exec = promisify(execFile);
 // Each checkpoint stores the whole day log again as a loose object. Git's own auto gc counts loose objects, not bytes, and waits for about 6,700 of them (some 1,000 checkpoints), so the checkpoint packs them itself once they pass this size.
@@ -11,11 +11,21 @@ const LOOSE_LIMIT_KIB = 16_384;
 // killed Pi left running (a big `git add` or gc), so that checkpoint is skipped and the next one, after the next turn, looks again.
 const STALE_LOCK_MS = 10 * 60_000;
 const LOCKS = ['index.lock', 'HEAD.lock', 'refs/heads/main.lock'];
+/** Profile files that never go into a checkpoint. */
+const PRIVATE = '/board/board.json';
+const readText = (path: string) => { try { return readFileSync(path, 'utf8'); } catch { return ''; } };
 
 export async function checkpoint(directory: string) {
   const git = (args: string[]) => exec('git', ['-C', directory, ...args], { maxBuffer: 1_000_000 });
   if (!existsSync(join(directory, '.git'))) await git(['init', '-q', '-b', 'main']);
   if (!existsSync(join(directory, '.gitignore'))) atomicWrite(join(directory, '.gitignore'), '/runs/\n/memory.html\n/usage.jsonl\n*.tmp\n');
+  // The board's settings hold its token. Excluded through .git/info/exclude, since an existing profile keeps its own .gitignore,
+  // and taken out of the index if an older checkpoint committed it.
+  const exclude = join(directory, '.git', 'info', 'exclude');
+  if (!readText(exclude).split('\n').includes(PRIVATE)) {
+    mkdirSync(dirname(exclude), { recursive: true });
+    appendFileSync(exclude, `${readText(exclude) && !readText(exclude).endsWith('\n') ? '\n' : ''}${PRIVATE}\n`);
+  }
   const locks = LOCKS.flatMap(name => {
     const path = join(directory, '.git', name), stat = statSync(path, { throwIfNoEntry: false });
     return stat ? [{ path, age: Date.now() - stat.mtimeMs }] : [];
@@ -24,6 +34,7 @@ export async function checkpoint(directory: string) {
   // A lock that cannot go (Windows EBUSY) makes git fail below, and the next turn tries again.
   for (const { path } of locks) try { rmSync(path, { force: true }); } catch { /* next turn retries */ }
   await git(['add', '-A', '--', '.']);
+  await git(['rm', '-q', '--cached', '--ignore-unmatch', '--', PRIVATE.slice(1)]);
   const status = await git(['diff', '--cached', '--name-only']);
   if (!status.stdout.trim()) return;
   await git(['-c', 'user.name=OptChat', '-c', 'user.email=optchat@localhost', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'Save OptChat memory']);

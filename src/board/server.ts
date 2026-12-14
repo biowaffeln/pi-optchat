@@ -102,8 +102,13 @@ export class BoardServer {
   private sessions: Session[] = [];
   private sessionsAt = 0;
   private refreshing?: Promise<void>;
-  constructor(readonly profile: string, readonly options: ServerOptions) {}
+  /** One Ledger for every view, so its fold is cached while the log stays the same. */
+  private readonly ledger: Ledger;
+  constructor(readonly profile: string, readonly options: ServerOptions) { this.ledger = new Ledger(profile); }
   get port() { return this.options.port; }
+  /** The address the server listens on, once started. */
+  get address() { const a = this.server?.address(); return a && typeof a === 'object' ? a.address : undefined; }
+  private get cookie() { return `optchat_board_${this.port}`; }
   get url() { return `http://${HOST}:${this.port}/`; }
   private origins() { return [`http://${HOST}:${this.port}`, `http://localhost:${this.port}`]; }
   async start() {
@@ -137,7 +142,7 @@ export class BoardServer {
   }
   async view() {
     const sessions = await this.live();
-    return boardView(basename(this.profile), new Ledger(this.profile).state(), readOutbox(this.profile), sessions);
+    return boardView(basename(this.profile), this.ledger.state(), readOutbox(this.profile), sessions);
   }
   private async push() {
     if (!this.clients.size) return;
@@ -156,7 +161,13 @@ export class BoardServer {
     if (req.method === 'POST' && origin !== undefined && !this.origins().includes(origin)) throw new BoardError(403, 'Cross-origin request refused.');
     if (url.pathname === '/api/hello') return json(res, 200, { board: 'optchat', profile: identity(this.profile), port: this.port, pid: process.pid });
     if (url.pathname === '/' && req.method === 'GET') return this.page(res);
-    if (url.pathname === '/memory' && req.method === 'GET') return this.memory(res);
+    if (url.pathname === '/memory' && req.method === 'GET') {
+      // A plain navigation can't send the token header, so the page's cookie stands in for it here (SameSite=Strict: another
+      // site's link to /memory arrives without it).
+      const header = req.headers['x-board-token'], cookie = new RegExp(`(?:^|;\\s*)${this.cookie}=([^;]+)`).exec(req.headers.cookie ?? '')?.[1];
+      if (!this.tokenOk(typeof header === 'string' ? header : cookie ?? null)) throw new BoardError(403, 'Bad or missing token. Open the board first.');
+      return this.memory(res);
+    }
     const asset = /^\/board\/([a-z]+\.(?:js|css))$/.exec(url.pathname)?.[1];
     if (asset && ASSETS[asset] && req.method === 'GET') {
       res.writeHead(200, { 'content-type': `${ASSETS[asset]}; charset=utf-8`, 'cache-control': 'no-store' });
@@ -200,6 +211,7 @@ export class BoardServer {
     const html = readFileSync(fileURLToPath(new URL('./page.html', import.meta.url)), 'utf8')
       .replaceAll('{{token}}', this.token).replaceAll('{{profile}}', basename(this.profile).replace(/[<>&"]/g, ''));
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer',
+      'set-cookie': `${this.cookie}=${this.token}; Path=/; HttpOnly; SameSite=Strict`,
       'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'" });
     res.end(html);
   }
@@ -213,7 +225,7 @@ export class BoardServer {
       'content-security-policy': inlineCsp(html) });
     // The one live thing on the page: how many threads need the user, as the board counts them, filled in now. Markup only,
     // so the CSP's script and style hashes stay valid.
-    const needs = boardView('', new Ledger(this.profile).state(), [], []).threads.filter(t => t.column === 'needs-you').length;
+    const needs = boardView('', this.ledger.state(), [], []).threads.filter(t => t.column === 'needs-you').length;
     res.end(html.replace('<!--needs-->', () => needs ? `<a class="needpill" href="/"><span><b class="num">${needs}</b> need you</span></a>` : ''));
   }
 }

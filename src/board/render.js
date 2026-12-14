@@ -127,6 +127,7 @@ function delivery(item) {
   if (item.state === 'waiting') return item.toLive ? `Recorded, going to session ${item.to}.` : 'Recorded. It goes to the next session that opens.';
   if (item.state === 'delivering') return `Recorded, on its way to session ${item.by ?? item.to}.`;
   if (item.state === 'delivered') return `Delivered to session ${item.by}.`;
+  if (item.state === 'undeliverable') return `Recorded, but not delivered: ${item.reason ?? 'Pi kept dropping it'}. Tell the agent in chat.`;
   return `Not sent: ${item.reason ?? 'refused'}.`;
 }
 function question(t, q, now) {

@@ -20,6 +20,7 @@ A thread is one piece of work the user cares about that outlives a turn: a PR, a
 | `links` | PRs, branches, files: `{ ref, label? }`, one per `ref` |
 | `questions` | `{ id, text, recommendation?, options?, asked, answered?, answer?, answeredBy? }`; ids `q1`, `q2`, … across the whole ledger. `answeredBy` is the `by` of the resolve event: `user` for an answer from the [board](board.md), `agent` for the tool |
 | `log` | Dated lines, one per change (the last 30 in the derived state) |
+| `answeredSinceStatus` | Derived: `true` when a question was answered after the status was last set, so a reader (the board) can tell an answered needs-user thread without the capped log |
 
 The status is set only by the agent (or the user, later): nothing changes it on its own. A run finishing is logged on its thread but does not move it to `in-review` or `needs-user`, since only the agent knows which it is.
 

@@ -31,6 +31,9 @@ export interface ThreadRun { id: string; title?: string; state: RunState; starte
 export interface Thread {
   id: string; title: string; status: ThreadStatus; cwd?: string; created: string; updated: string;
   runs: ThreadRun[]; links: Link[]; questions: Question[]; log: LogLine[];
+  /** Set when a question was answered after the thread's status was last set (create, status, close), so a reader can tell a
+   * needs-user thread the user has answered without the capped log. */
+  answeredSinceStatus?: true;
 }
 /** One line of a thread's log: what happened in words, plus the event's type and author, and for create, status and close the
  * status it left the thread in, so a reader can draw status changes and the user's own lines apart from the rest. */
@@ -110,15 +113,15 @@ export function fold(events: readonly LedgerEvent[], lines = events.length): Led
       threads.set(e.thread, thread);
     } else {
       if (!thread) continue;
-      if (e.type === 'status') thread.status = e.status;
-      else if (e.type === 'close') thread.status = 'done';
+      if (e.type === 'status') { thread.status = e.status; delete thread.answeredSinceStatus; }
+      else if (e.type === 'close') { thread.status = 'done'; delete thread.answeredSinceStatus; }
       else if (e.type === 'ask') {
         if (questionOf(threads.values(), e.question)) continue;
         thread.questions.push({ id: e.question, text: e.text, ...e.recommendation && { recommendation: e.recommendation }, ...e.options?.length && { options: e.options }, asked: e.at });
       } else if (e.type === 'resolve') {
         const question = thread.questions.find(q => q.id === e.question);
         if (!question || question.answered) continue;
-        question.answered = e.at; question.answer = e.answer; question.answeredBy = e.by;
+        question.answered = e.at; question.answer = e.answer; question.answeredBy = e.by; thread.answeredSinceStatus = true;
       } else if (e.type === 'link') {
         const link = thread.links.find(l => l.ref === e.ref);
         if (link) { if (e.label) link.label = e.label; } else thread.links.push({ ref: e.ref, ...e.label && { label: e.label } });

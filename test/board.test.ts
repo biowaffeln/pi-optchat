@@ -93,8 +93,8 @@ test('two sessions on the profile: exactly one delivers, and the one the item is
 test('mailboxes in several real processes deliver one item exactly once', async () => {
   const { dir } = await sample();
   await submit(dir, { kind: 'answer', request: 'r1', question: 'q1', answer: 'Delete it' });
-  // Every process stays alive until all have checked: a claim whose process is gone is taken over (after a memory check),
-  // which is the crash case below, not this one.
+  // Every process stays alive until all have checked: a claim whose process is gone is taken over, which is the crash case
+  // below, not this one.
   const children = Array.from({ length: 6 }, (_, i) => forkProcess(new URL('./fixtures/board-mailbox.ts', import.meta.url).pathname, [dir, `b${i}`], { execArgv: ['--import', 'tsx'], stdio: ['ignore', 'ignore', 'inherit', 'ipc'] }));
   const outputs = await Promise.all(children.map(child => new Promise<string[]>((done, fail) => {
     child.once('message', m => done(m as string[])); child.on('error', fail);
@@ -320,7 +320,7 @@ test('a claim that was never delivered (crash between claim and send) is taken o
 test('the same message text twice, with two request ids, is delivered twice', async () => {
   const { dir } = await sample();
   const memory: string[] = [];
-  const s = new Mailbox(dir, { branch: 'b1', ready: () => true, deliver: text => { memory.push(text); }, has: (text: string) => memory.includes(text) } as MailboxOptions);
+  const s = new Mailbox(dir, { branch: 'b1', ready: () => true, deliver: text => { memory.push(text); } });
   await submit(dir, { kind: 'message', request: 'm1', thread: 't1', text: 'continue' }); await s.check();
   await submit(dir, { kind: 'message', request: 'm2', thread: 't1', text: 'continue' }); await s.check();
   assert.equal(memory.length, 2);
@@ -411,7 +411,7 @@ test('the Memory tab serves the profile\'s memory browser snapshot under a CSP t
   const { dir } = await sample(), port = await freePort();
   const server = await new BoardServer(dir, { port, sessions: async () => [] }).start();
   const get = (path: string) => new Promise<{ status: number; csp: string; body: string }>((done, fail) => {
-    const req = httpRequest({ host: '127.0.0.1', port, path, headers: { host: `127.0.0.1:${port}` } }, res => {
+    const req = httpRequest({ host: '127.0.0.1', port, path, headers: { host: `127.0.0.1:${port}`, 'x-board-token': server.token } }, res => {
       let body = ''; res.on('data', d => { body += d; }); res.on('end', () => done({ status: res.statusCode!, csp: String(res.headers['content-security-policy'] ?? ''), body }));
     });
     req.on('error', fail); req.end();
@@ -475,9 +475,10 @@ test('the Memory tab shows how many threads need the user, counted when it is se
   writeFileSync(join(dir, 'memory.html'), '<header class="top"><!--needs--></header>');
   const server = await new BoardServer(dir, { port, sessions: async () => [] }).start();
   try {
-    assert.match((await call(port, '/memory')).body, /class="needpill"[^>]*><span><b class="num">1<\/b> need you/);
+    const token = { headers: { 'x-board-token': server.token } };
+    assert.match((await call(port, '/memory', token)).body, /class="needpill"[^>]*><span><b class="num">1<\/b> need you/);
     await new Ledger(dir).apply({ type: 'resolve', question: 'q1', answer: 'Keep it' }, 'user');
-    assert.doesNotMatch((await call(port, '/memory')).body, /needpill/);
+    assert.doesNotMatch((await call(port, '/memory', token)).body, /needpill/);
   } finally { await server.close(); }
 });
 
