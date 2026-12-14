@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { fork as forkProcess, spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
 import { join } from 'node:path';
 import { Ledger, parseEvents } from '../src/ledger.ts';
@@ -10,6 +10,9 @@ import { machineId } from '../src/machine.ts';
 import { compact, finishItem, Mailbox, outboxFile, readOutbox, repair, submit, BoardError, type MailboxOptions } from '../src/board/outbox.ts';
 import { BoardServer, BoardSession, boardConfigFile, inlineCsp, probe, readBoardConfig, target } from '../src/board/server.ts';
 import { column } from '../src/board/view.ts';
+import { checkpoint } from '../src/checkpoint.ts';
+
+const until = async (check: () => boolean, ms = 5000) => { const deadline = Date.now() + ms; while (!check() && Date.now() < deadline) await new Promise(r => setTimeout(r, 10)); return check(); };
 
 // Short paths: lock sockets have a ~103-byte limit on macOS.
 const profile = () => mkdtempSync(join(process.platform === 'win32' ? process.env.TMPDIR ?? '.' : '/tmp', 'ob-'));
@@ -476,4 +479,158 @@ test('the Memory tab shows how many threads need the user, counted when it is se
     await new Ledger(dir).apply({ type: 'resolve', question: 'q1', answer: 'Keep it' }, 'user');
     assert.doesNotMatch((await call(port, '/memory')).body, /needpill/);
   } finally { await server.close(); }
+});
+
+test('a deliver that throws releases its claim, so another session sends it', async () => {
+  const { dir } = await sample();
+  await submit(dir, { kind: 'answer', request: 'r1', question: 'q1', answer: 'Keep it' });
+  let tries = 0;
+  const bad = new Mailbox(dir, { branch: 'b-bad', ready: () => true, deliver: () => { tries++; throw new Error('stale ctx'); } });
+  await assert.rejects(bad.check(), /stale ctx/);
+  assert.equal(tries, 1); assert.equal(readOutbox(dir)[0].claims.length, 0, 'the claim is released');
+  assert.equal(readOutbox(dir)[0].delivered, undefined, 'nothing is logged delivered before it is in the chat');
+  const other = mailbox(dir, 'b-other');
+  await other.box.check();
+  assert.equal(other.delivered.length, 1);
+});
+
+test('a ledger write that fails voids the intent: a second answer is the only one recorded and delivered', async (t) => {
+  if (process.platform === 'win32' || process.getuid?.() === 0) return t.skip('needs file permissions');
+  const { dir } = await sample(), log = join(dir, 'ledger', 'events.jsonl');
+  chmodSync(log, 0o400);
+  await assert.rejects(submit(dir, { kind: 'answer', request: 'r1', question: 'q1', answer: 'Keep it' }), (e: unknown) => e instanceof BoardError && e.status === 500 && /Nothing was recorded/.test(e.message));
+  chmodSync(log, 0o600);
+  assert.ok(readOutbox(dir)[0].void, 'the failed intent is voided at once');
+  assert.equal(new Ledger(dir).state().threads[0].questions[0].answered, undefined, 'and the question is still open');
+  await submit(dir, { kind: 'answer', request: 'r2', question: 'q1', answer: 'Keep it' });
+  const s = mailbox(dir, 'b1', { grace: 0 });
+  await s.box.check(); await s.box.check(); await s.box.check();
+  assert.equal(s.delivered.length, 1); assert.equal(resolves(dir).length, 1);
+  // A crash left the first intent unfinished instead (no void): repair must not take the second answer's resolve for its own.
+  const { dir: dir2 } = await sample();
+  mkdirSync(join(dir2, 'board'));
+  appendJson(outboxFile(dir2), { v: 1, at: new Date(Date.now() - 60_000).toISOString(), type: 'answer', id: 'id-r1', request: 'r1', thread: 't1', question: 'q1', answer: 'Keep it' });
+  await submit(dir2, { kind: 'answer', request: 'r2', question: 'q1', answer: 'Keep it' });
+  const s2 = mailbox(dir2, 'b1', { grace: 0 });
+  await s2.box.check(); await s2.box.check(); await s2.box.check();
+  assert.equal(s2.delivered.length, 1, 'delivered once');
+  assert.ok(readOutbox(dir2).find(i => i.id === 'id-r1')?.void);
+});
+
+test('a message Pi drops is released and sent again later, and given up after a few drops, still recorded', async () => {
+  const { dir } = await sample();
+  await submit(dir, { kind: 'answer', request: 'r1', question: 'q1', answer: 'Keep it' });
+  const sent: string[] = [], warnings: string[] = [];
+  let now = Date.now();
+  const box = new Mailbox(dir, { branch: 'b1', ready: () => true, backoff: 1000, now: () => new Date(now), warn: w => { warnings.push(w); }, deliver: text => { sent.push(text); return 'dropped'; } });
+  await box.check();
+  assert.equal(sent.length, 1); assert.equal(readOutbox(dir)[0].claims.length, 0); assert.equal(readOutbox(dir)[0].dropped, 1);
+  await box.check();
+  assert.equal(sent.length, 1, 'not again before the backoff');
+  now += 1000; await box.check(); now += 2000; await box.check();
+  assert.equal(sent.length, 3);
+  assert.match(readOutbox(dir)[0].undeliverable ?? '', /dropped it 3 times/);
+  assert.match(warnings.join('\n'), /could not be delivered after 3 tries\. It is recorded in the ledger/);
+  const other = mailbox(dir, 'b2', { grace: 0 }); await other.box.check();
+  assert.equal(other.delivered.length, 0, 'nobody tries an undeliverable item');
+  assert.equal(new Ledger(dir).state().threads[0].questions[0].answer, 'Keep it', 'the answer stays recorded');
+});
+
+test('ready() is asked again under the lock: a session that turned busy meanwhile claims nothing', async () => {
+  const { dir } = await sample();
+  await submit(dir, { kind: 'answer', request: 'r1', question: 'q1', answer: 'Keep it' });
+  let asked = 0;
+  const s = mailbox(dir, 'b1', { ready: () => ++asked === 1 });
+  await s.box.check();
+  assert.ok(asked >= 2); assert.equal(s.delivered.length, 0); assert.equal(readOutbox(dir)[0].claims.length, 0);
+});
+
+test('a session that closes while its message waits in Pi\'s queue releases it, and the next session sends it', async () => {
+  const { dir } = await sample();
+  await submit(dir, { kind: 'answer', request: 'r1', question: 'q1', answer: 'Keep it' });
+  const waiting = new Mailbox(dir, { branch: 'b1', ready: () => true, deliver: () => new Promise(() => {}) });
+  const going = waiting.check();
+  assert.ok(await until(() => readOutbox(dir)[0].claims.length === 1));
+  await waiting.close(); await going;
+  assert.equal(readOutbox(dir)[0].claims.length, 0); assert.equal(readOutbox(dir)[0].delivered, undefined);
+  const next = mailbox(dir, 'b2'); await next.box.check();
+  assert.equal(next.delivered.length, 1); assert.ok(readOutbox(dir)[0].delivered);
+});
+
+test('an answered needs-user thread stays with its agent after the resolve falls off the capped log', async () => {
+  const { dir, ledger } = await sample();
+  await ledger.apply({ type: 'status', thread: 't1', status: 'needs-user' });
+  await ledger.apply({ type: 'resolve', question: 'q1', answer: 'Keep it' }, 'user');
+  for (let i = 0; i < 35; i++) await ledger.apply({ type: 'note', thread: 't1', text: `n${i}` });
+  const thread = new Ledger(dir).state().threads[0];
+  assert.ok(!thread.log.some(l => l.type === 'resolve'), 'the resolve is off the log');
+  assert.equal(column(thread), 'running');
+  await ledger.apply({ type: 'status', thread: 't1', status: 'needs-user' });
+  assert.equal(column(new Ledger(dir).state().threads[0]), 'needs-you', 'a new needs-user status stands');
+});
+
+test('the server folds the ledger once while it is unchanged', async () => {
+  const { dir } = await sample();
+  const server = new BoardServer(dir, { port: 0, sessions: async () => [] });
+  const proto = Ledger.prototype as unknown as { read: (...a: unknown[]) => unknown };
+  const read = proto.read;
+  let reads = 0;
+  proto.read = function (this: unknown, ...a: unknown[]) { reads++; return read.apply(this, a); };
+  try {
+    await server.view(); await server.view(); await server.view();
+    assert.equal(reads, 1);
+    await new Ledger(dir).apply({ type: 'note', thread: 't1', text: 'changed' });
+    reads = 0; await server.view();
+    assert.ok(reads >= 1, 'and again once it changed');
+  } finally { proto.read = read; }
+});
+
+test('the server listens on 127.0.0.1 only, compares the whole token, finishes stale intents on start, and refuses a voided retry again', async () => {
+  const { dir, ledger } = await sample(), port = await freePort();
+  mkdirSync(join(dir, 'board'));
+  appendJson(outboxFile(dir), { v: 1, at: new Date().toISOString(), type: 'answer', id: 'id-r0', request: 'r0', thread: 't1', question: 'q1', answer: 'Delete it' });
+  const server = await new BoardServer(dir, { port, sessions: async () => [] }).start();
+  try {
+    assert.equal(server.address, '127.0.0.1');
+    assert.ok(readOutbox(dir)[0].recorded, 'the half-done intent is finished before the board is up');
+    const wrong = server.token.slice(0, -1) + (server.token.endsWith('A') ? 'B' : 'A');
+    assert.equal((await call(port, '/api/state', { headers: { 'x-board-token': wrong } })).status, 403, 'same length, wrong token');
+    await ledger.apply({ type: 'ask', thread: 't1', text: 'Another?' });
+    await ledger.apply({ type: 'resolve', question: 'q2', answer: 'no' }, 'agent');
+    const json = { 'content-type': 'application/json', 'x-board-token': server.token }, body = JSON.stringify({ request: 'rv', question: 'q2', answer: 'yes' });
+    assert.equal((await call(port, '/api/answer', { method: 'POST', headers: json, body })).status, 409);
+    assert.equal((await call(port, '/api/answer', { method: 'POST', headers: json, body })).status, 409, 'the retry gets the refusal again');
+  } finally { await server.close(); }
+});
+
+test('the Memory tab needs the token like the rest: the page\'s cookie or the header', async () => {
+  const { dir } = await sample(), port = await freePort();
+  writeFileSync(join(dir, 'memory.html'), '<p>snapshot</p>');
+  const server = await new BoardServer(dir, { port, sessions: async () => [] }).start();
+  try {
+    assert.equal((await call(port, '/memory')).status, 403, 'no token');
+    assert.equal((await call(port, '/memory', { headers: { cookie: `optchat_board_${port}=nope` } })).status, 403);
+    const cookie = await new Promise<string>((done, fail) => {
+      httpRequest({ host: '127.0.0.1', port, path: '/', headers: { host: `127.0.0.1:${port}` } }, res => { res.resume(); done(String(res.headers['set-cookie'] ?? '')); }).on('error', fail).end();
+    });
+    assert.match(cookie, new RegExp(`^optchat_board_${port}=[^;]+; Path=/; HttpOnly; SameSite=Strict`));
+    assert.equal((await call(port, '/memory', { headers: { cookie: cookie.split(';')[0] } })).status, 200);
+    assert.equal((await call(port, '/memory', { headers: { 'x-board-token': server.token } })).status, 200);
+  } finally { await server.close(); }
+});
+
+test('board.json, which holds the token, stays out of the profile\'s Git checkpoint', async () => {
+  const { dir } = await sample();
+  mkdirSync(join(dir, 'board'), { recursive: true });
+  writeFileSync(join(dir, 'board', 'board.json'), '{"enabled":true,"token":"secret"}\n');
+  await checkpoint(dir);
+  const files = spawnSync('git', ['-C', dir, 'ls-files'], { encoding: 'utf8' }).stdout;
+  assert.match(files, /ledger\/events\.jsonl/);
+  assert.doesNotMatch(files, /board\.json/);
+  // A profile that committed it before is cleaned up by the next checkpoint.
+  spawnSync('git', ['-C', dir, 'add', '-f', 'board/board.json']);
+  spawnSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'old']);
+  writeFileSync(join(dir, 'ledger', 'extra'), 'x');
+  await checkpoint(dir);
+  assert.doesNotMatch(spawnSync('git', ['-C', dir, 'ls-files'], { encoding: 'utf8' }).stdout, /board\.json/);
 });

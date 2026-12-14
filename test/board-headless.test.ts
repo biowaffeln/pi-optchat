@@ -5,6 +5,7 @@ import { createServer, request as httpRequest } from 'node:http';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createAssistantMessageEventStream, type AssistantMessage } from '@earendil-works/pi-ai';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ExtensionFactory, type ExtensionUIContext } from '@earendil-works/pi-coding-agent';
 import optchat from '../src/index.ts';
 import { createProfile, loadConfig, profilePath, saveConfig } from '../src/profiles.ts';
@@ -29,7 +30,8 @@ after(() => {
 });
 
 /** A headless Pi (print or RPC) whose model answers "OK to: <prompt>" and records what each call was sent. */
-async function headless(mode: 'print' | 'rpc', options: { flag?: string; bound?: string; later?: ExtensionFactory; delay?: () => number } = {}) {
+async function headless(mode: 'print' | 'rpc', options: { flag?: string; bound?: string; later?: ExtensionFactory; delay?: () => number;
+  reply?: (call: number) => AssistantMessage['content'] | Promise<AssistantMessage['content']> } = {}) {
   const dir = mkdtempSync(join(root, 's-'));
   const sent: string[] = [], errors: string[] = [];
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models.json'), refreshOnCreate: false });
@@ -39,11 +41,14 @@ async function headless(mode: 'print' | 'rpc', options: { flag?: string; bound?:
     streamSimple(model, context) {
       sent.push(JSON.stringify(context.messages));
       const last = context.messages.at(-1);
-      const prompt = textContent(last && 'content' in last ? last.content : '');
-      const message: AssistantMessage = { role: 'assistant', content: [{ type: 'text', text: `OK to: ${prompt}` }],
-        api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(), stopReason: 'stop', usage: emptyUsage() };
+      const prompt = textContent(last && 'content' in last ? last.content : ''), call = sent.length;
       const stream = createAssistantMessageEventStream();
-      const reply = () => { stream.push({ type: 'start', partial: message }); stream.push({ type: 'done', reason: 'stop', message }); stream.end(); };
+      const reply = () => void (async () => {
+        const content = options.reply ? await options.reply(call) : [{ type: 'text' as const, text: `OK to: ${prompt}` }];
+        const message: AssistantMessage = { role: 'assistant', content, api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
+          stopReason: content.some(c => c.type === 'toolCall') ? 'toolUse' : 'stop', usage: emptyUsage() };
+        stream.push({ type: 'start', partial: message }); stream.push({ type: 'done', reason: message.stopReason as 'stop', message }); stream.end();
+      })();
       const delay = options.delay?.() ?? 0;
       if (delay) setTimeout(reply, delay); else queueMicrotask(reply);
       return stream;
@@ -231,4 +236,46 @@ test('an answer steered into a running turn and still queued when the session qu
     assert.ok(await until(() => next.sent.some(m => m.includes('You are OptChat') && m.includes('[board answer] My answer to q1'))), 'the next session delivers it');
     assert.ok(await until(() => !!readOutbox(dir)[0].delivered));
   } finally { await next.close(); }
+});
+
+test('a board answer that arrives mid-turn is steered into that turn, not held until it ends', async () => {
+  const dir = fixture('steer');
+  const ledger = new Ledger(dir);
+  await ledger.apply({ type: 'create', title: 'Steer thread' });
+  await ledger.apply({ type: 'ask', thread: 't1', text: 'Ship it?' });
+  let release!: () => void;
+  const gate = new Promise<void>(r => { release = r; });
+  const reply = async (call: number): Promise<AssistantMessage['content']> => {
+    if (call === 1) { await gate; return [{ type: 'toolCall', id: 'c1', name: 'peers', arguments: {} }]; }
+    return [{ type: 'text', text: `reply ${call}` }];
+  };
+  const pi = await headless('rpc', { flag: 'steer', reply });
+  try {
+    const going = pi.ask('go');
+    assert.ok(await until(() => pi.sent.length >= 1));
+    const { submit } = await import('../src/board/outbox.ts');
+    await submit(dir, { kind: 'answer', request: 'r1', question: 'q1', answer: 'yes' });
+    assert.ok(await until(() => readOutbox(dir)[0].claims.length > 0), 'taken mid-turn');
+    release(); await going;
+    assert.ok(pi.sent[1]?.includes('[board answer] My answer to q1'), 'the call right after the tool call has it (steer, not follow-up)');
+    assert.ok(await until(() => !!readOutbox(dir)[0].delivered));
+  } finally { await pi.close(); }
+});
+
+test('a session with an import in progress takes nothing from the board', async () => {
+  const dir = fixture('importing');
+  const ledger = new Ledger(dir);
+  await ledger.apply({ type: 'create', title: 'Import thread' });
+  await ledger.apply({ type: 'ask', thread: 't1', text: 'Ship it?' });
+  const { submit } = await import('../src/board/outbox.ts');
+  await submit(dir, { kind: 'answer', request: 'r1', question: 'q1', answer: 'yes' });
+  mkdirSync(join(dir, 'imports'), { recursive: true });
+  const id = '00000000-0000-4000-8000-000000000000';
+  writeFileSync(join(dir, 'imports', 'pending.json'), JSON.stringify({ id, mode: 'append', previous: '.', target: `memories/${id}`, created: '2026-12-09', added: 1, skipped: 0, total: 1, inputBytes: 1 }));
+  const pi = await headless('rpc', { flag: 'importing' });
+  try {
+    await new Promise(r => setTimeout(r, 1500));
+    assert.equal(readOutbox(dir)[0].claims.length, 0, 'nothing claimed while the import is open');
+    assert.ok(!pi.sent.some(m => m.includes('[board answer]')));
+  } finally { await pi.close(); rmSync(join(dir, 'imports'), { recursive: true }); }
 });
