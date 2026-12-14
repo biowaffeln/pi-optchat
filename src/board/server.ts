@@ -211,7 +211,10 @@ export class BoardServer {
     catch { throw new BoardError(404, 'No memory snapshot yet. Run /optchat browse in a session on this profile, then reload.'); }
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer',
       'content-security-policy': inlineCsp(html) });
-    res.end(html);
+    // The one live thing on the page: how many threads need the user, as the board counts them, filled in now. Markup only,
+    // so the CSP's script and style hashes stay valid.
+    const needs = boardView('', new Ledger(this.profile).state(), [], []).threads.filter(t => t.column === 'needs-you').length;
+    res.end(html.replace('<!--needs-->', () => needs ? `<a class="needpill" href="/"><span><b class="num">${needs}</b> need you</span></a>` : ''));
   }
 }
 

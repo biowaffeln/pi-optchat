@@ -7,9 +7,20 @@ import { itemState, type Item } from './outbox.ts';
 export type Column = 'running' | 'needs-you' | 'in-review' | 'done';
 export interface Session { id: string; pid?: number; cwd?: string; created?: string; working?: boolean }
 
-/** A thread with an open question needs the user whatever its status says; parked threads sit with the done ones. */
+/** A needs-user thread whose questions the user has all answered since that status was set: its agent has the answer and owes
+ * the next status, so the thread no longer waits on the user. Read from the log (the last status line, then a resolve after
+ * it); a status line that fell off the capped log counts as older than any answer. */
+export function awaitingAgent(thread: Thread) {
+  if (thread.status !== 'needs-user' || openQuestions(thread).length) return false;
+  const lastStatus = thread.log.findLastIndex(l => l.status !== undefined);
+  return thread.log.slice(lastStatus + 1).some(l => l.type === 'resolve');
+}
+
+/** A thread with an open question needs the user whatever its status says, and so does a needs-user one, until the user has
+ * answered (then it shows as running, waiting for its agent); parked threads sit with the done ones. */
 export function column(thread: Thread): Column {
-  if (thread.status === 'needs-user' || openQuestions(thread).length) return 'needs-you';
+  if (openQuestions(thread).length) return 'needs-you';
+  if (thread.status === 'needs-user') return awaitingAgent(thread) ? 'running' : 'needs-you';
   if (thread.status === 'in-review') return 'in-review';
   if (thread.status === 'running') return 'running';
   return 'done';
@@ -20,7 +31,7 @@ export function boardView(profile: string, state: LedgerState, outbox: Item[], s
   return {
     profile, now: now.toISOString(), sessions,
     threads: state.threads.map(t => ({
-      id: t.id, title: t.title, status: t.status, column: column(t), ...t.cwd && { cwd: t.cwd }, created: t.created, updated: t.updated,
+      id: t.id, title: t.title, status: t.status, column: column(t), ...awaitingAgent(t) && { awaitingAgent: true as const }, ...t.cwd && { cwd: t.cwd }, created: t.created, updated: t.updated,
       questions: t.questions.map(q => ({ ...q, options: q.options ?? [], ...!q.answered && { waiting: waited(q.asked, now) } })),
       runs: t.runs.map(r => seenRun(r, alive)),
       links: t.links, log: t.log,

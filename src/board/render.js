@@ -90,6 +90,7 @@ function card(t, now) {
   if (lost) meta.push(`<span class="ag gone"><span class="dot"></span>${lost} interrupted</span>`);
   for (const l of t.links) { const n = prNumber(l); if (n) meta.push(`<span class="chip">#${h(n)}</span>`); }
   if (t.status === 'parked') meta.push('<span>parked</span>');
+  if (t.awaitingAgent) meta.push('<span>answered, waiting for agent</span>');
   const age = q ? `<span class="age wait">waiting ${h(span(minutes(oldestAsk(t), now)))}</span>` : `<span class="age">${h(ago(t.updated, now))}</span>`;
   return `<li><button type="button" class="card" data-act="open" data-id="${h(t.id)}" aria-current="${t.id === selected}">
     <span class="c-top"><span class="proj">${h(folder(t.cwd) || t.id)}</span>${age}</span>
@@ -149,7 +150,7 @@ function answered(t, now) {
     const pending = item && item.state !== 'delivered' && item.state !== 'void';
     if (!pending && minutes(q.answered, now) > 10) return [];
     const who = q.answeredBy === 'user' ? 'You' : h(q.answeredBy ?? 'Someone');
-    return [`<div class="q done">${who} answered <b>${h(q.answer)}</b> to “${h(q.text)}”. ${h(delivery(item))}</div>`];
+    return [`<div class="q done">${who} answered <b>${h(q.answer)}</b> to “${h(q.text)}” · ${h(delivery(item))}</div>`];
   }).join('');
 }
 function logLine(line, unseen, now) {
@@ -183,7 +184,7 @@ function sentRow(o, now) {
 }
 function detail(t, state) {
   const now = state.now, open = openOf(t), oldest = oldestAsk(t);
-  const props = [`<span class="prop">${st(ICON_OF_COLUMN[t.column])}${t.status === 'parked' ? 'Parked' : label(t.column)}</span>`,
+  const props = [`<span class="prop">${st(ICON_OF_COLUMN[t.column])}${t.status === 'parked' ? 'Parked' : t.awaitingAgent ? 'Answered, waiting for agent' : label(t.column)}</span>`,
     t.cwd ? `<span class="prop" title="${h(t.cwd)}">${h(folder(t.cwd))}</span>` : '', `<span class="prop">${h(t.id)}</span>`,
     oldest ? `<span class="prop wait">waiting ${h(span(minutes(oldest, now)))}</span>` : ''].join('');
   const asks = open.length ? `<section class="sec"><h3 class="sec-h">Waiting on you<span class="aside">for ${h(span(minutes(oldest, now)))}</span></h3>${open.map(q => question(t, q, now)).join('')}</section>` : '';

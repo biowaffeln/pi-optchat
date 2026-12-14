@@ -439,3 +439,40 @@ test('a log line from the user and a status change reach the board state with th
     assert.ok(state.threads[0].questions[0].asked, 'when a question was asked is in the state');
   } finally { await server.close(); }
 });
+
+test('answering the last open question moves a needs-user thread to Running, marked as waiting for its agent, until it sets a status', async () => {
+  const { dir, ledger } = await sample(), port = await freePort();
+  await ledger.apply({ type: 'status', thread: 't1', status: 'needs-user' });
+  await ledger.apply({ type: 'create', title: 'Asked without a question' });
+  await ledger.apply({ type: 'status', thread: 't2', status: 'needs-user' });
+  const server = await new BoardServer(dir, { port, sessions: async () => [] }).start();
+  const state = async () => JSON.parse((await call(port, '/api/state', { headers: { 'x-board-token': server.token } })).body);
+  const t = async (id: string) => (await state()).threads.find((x: { id: string }) => x.id === id);
+  try {
+    assert.equal((await t('t1')).column, 'needs-you');
+    assert.equal((await t('t2')).column, 'needs-you', 'needs-user with nothing answered still needs the user');
+    await ledger.apply({ type: 'resolve', question: 'q1', answer: 'Delete it' }, 'user');
+    const answered = await t('t1');
+    assert.equal(answered.column, 'running'); assert.equal(answered.awaitingAgent, true);
+    assert.equal((await state()).threads.filter((x: { column: string }) => x.column === 'needs-you').length, 1, 'the count drops with it');
+    await ledger.apply({ type: 'ask', thread: 't1', text: 'And the backup?' });
+    assert.equal((await t('t1')).column, 'needs-you', 'a new question brings it back');
+    await ledger.apply({ type: 'resolve', question: 'q2', answer: 'Keep it' }, 'user');
+    await ledger.apply({ type: 'status', thread: 't1', status: 'needs-user', note: 'one more thing' });
+    assert.equal((await t('t1')).column, 'needs-you', 'a needs-user status set after the answer stands');
+    await ledger.apply({ type: 'status', thread: 't1', status: 'in-review' });
+    const reviewed = await t('t1');
+    assert.equal(reviewed.column, 'in-review'); assert.equal(reviewed.awaitingAgent, undefined);
+  } finally { await server.close(); }
+});
+
+test('the Memory tab shows how many threads need the user, counted when it is served', async () => {
+  const { dir } = await sample(), port = await freePort();
+  writeFileSync(join(dir, 'memory.html'), '<header class="top"><!--needs--></header>');
+  const server = await new BoardServer(dir, { port, sessions: async () => [] }).start();
+  try {
+    assert.match((await call(port, '/memory')).body, /class="needpill"[^>]*><span><b class="num">1<\/b> need you/);
+    await new Ledger(dir).apply({ type: 'resolve', question: 'q1', answer: 'Keep it' }, 'user');
+    assert.doesNotMatch((await call(port, '/memory')).body, /needpill/);
+  } finally { await server.close(); }
+});
