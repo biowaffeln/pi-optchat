@@ -1,7 +1,7 @@
 // The board's markup side: turns the state from client.js into the page. client.js (data) and the server stay as they are; this
 // file and skin.css are the look. Everything shown comes from GET /api/state; what the page keeps itself (the open thread, the
 // pane width, which option is picked, drafts, when you last looked at a thread) lives in the URL hash and localStorage.
-import { answer, connect, message, subscribe } from './client.js';
+import { answer, connect, message, retry, subscribe } from './client.js';
 
 const $ = (selector, root = document) => root.querySelector(selector);
 const h = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -130,6 +130,7 @@ function delivery(item) {
   if (item.state === 'undeliverable') return `Recorded, but not delivered: ${item.reason ?? 'Pi kept dropping it'}. Tell the agent in chat.`;
   return `Not sent: ${item.reason ?? 'refused'}.`;
 }
+const retryButton = item => item?.state === 'undeliverable' ? ` <button type="button" class="linkbtn" data-act="retry" data-id="${h(item.id)}">Try again</button>` : '';
 function question(t, q, now) {
   const pick = choices.get(q.id) ?? (q.options.includes(q.recommendation) ? q.recommendation : undefined);
   const note = notes.get(q.id);
@@ -151,7 +152,7 @@ function answered(t, now) {
     const pending = item && item.state !== 'delivered' && item.state !== 'void';
     if (!pending && minutes(q.answered, now) > 10) return [];
     const who = q.answeredBy === 'user' ? 'You' : h(q.answeredBy ?? 'Someone');
-    return [`<div class="q done">${who} answered <b>${h(q.answer)}</b> to “${h(q.text)}” · ${h(delivery(item))}</div>`];
+    return [`<div class="q done">${who} answered <b>${h(q.answer)}</b> to “${h(q.text)}” · ${h(delivery(item))}${retryButton(item)}</div>`];
   }).join('');
 }
 function logLine(line, unseen, now) {
@@ -181,7 +182,7 @@ function linkRow(l) {
 }
 function sentRow(o, now) {
   const what = o.kind === 'answer' ? `${o.question}: ${o.answer}` : o.text;
-  return `<div class="row">${icon.sent}<span class="nm" title="${h(what)}">${h(what)}</span><span class="as">${h(ago(o.at, now))}</span><span class="rep">${h(delivery(o))}</span></div>`;
+  return `<div class="row">${icon.sent}<span class="nm" title="${h(what)}">${h(what)}</span><span class="as">${h(ago(o.at, now))}</span><span class="rep">${h(delivery(o))}${retryButton(o)}</span></div>`;
 }
 function detail(t, state) {
   const now = state.now, open = openOf(t), oldest = oldestAsk(t);
@@ -286,6 +287,7 @@ document.addEventListener('click', event => {
   else if (act === 'close') select(undefined);
   else if (act === 'wide') setWide(!wide);
   else if (act === 'next') nextNeeds();
+  else if (act === 'retry') { el.disabled = true; retry(el.dataset.id).catch(error => { el.disabled = false; el.title = error.message; }); }
   else if (act === 'pick') {
     choices.set(el.dataset.q, el.dataset.label);
     for (const o of el.parentElement.querySelectorAll('.opt')) o.setAttribute('aria-checked', String(o === el));

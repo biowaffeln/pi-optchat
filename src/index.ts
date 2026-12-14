@@ -224,7 +224,6 @@ export default function optchat(pi: ExtensionAPI) {
       // After the flush, so what the board delivered is in memory; a board message still waiting in Pi's queue is released here
       // and sent again by the next session.
       await old.board?.close();
-      for (const settle of [...boardWaiting.values()]) settle('dropped');
       if (!pendingImport(old.dir)) {
         old.inbox.recover(old.memory);
         // Reports this session never got to deliver go into its memory as they are, so the trunk has them: the next session
@@ -394,7 +393,7 @@ export default function optchat(pi: ExtensionAPI) {
       // Not in a one-shot print or JSON run: it would take answers meant for a session that stays, and run them beside its own prompt.
       const a = active;
       if (ctx.mode === 'tui' || ctx.mode === 'rpc') a.board = new BoardSession(dir, { branch: started.info.id, warn: text => ctx.ui.notify(text, 'warning'),
-        deliver: text => boardDelivery(text, () => ctx.isIdle()),
+        deliver: (text, signal) => boardDelivery(text, () => ctx.isIdle(), signal),
         ready: () => active === a && !stopping && !importing && !undoing && !pendingImport(dir) }).start();
     } catch (error) {
       untitle?.(); untitle = undefined; title.clear();
@@ -527,27 +526,31 @@ export default function optchat(pi: ExtensionAPI) {
     } catch (error) { ctx.ui.notify(`OptChat could not read notes from other sessions: ${errorText(error)}`, 'warning'); }
   };
   const DUPLICATE_REPORT = '(duplicate report, already delivered)';
-  // Board deliveries waiting to show up in the chat, by text (docs/board.md). One at a time: the mailbox sends the next only
-  // after this one settles.
-  const boardWaiting = new Map<string, (outcome: Delivery) => void>();
-  /** Sends a board message into the session, steered like typed input, and settles once it is in the chat, or as dropped when
-   * Pi sits idle for a while without it ever arriving (a failed prompt, another extension taking the input). */
-  const boardDelivery = (text: string, isIdle: () => boolean) => new Promise<Delivery>((resolve, reject) => {
+  const DUPLICATE_BOARD = '(duplicate board message, already delivered)';
+  /** True while OptChat's own agent_settled work (the checkpoint) runs: Pi holds new prompts until it ends, so that time is not
+   * Pi sitting idle with a board message it dropped. */
+  let settling = false;
+  /** Sends a board message into the session, steered like typed input. The mailbox learns that it arrived from message_end
+   * (below); this only watches for Pi sitting idle for a while without it (a failed prompt, another extension taking the
+   * input), and then settles 'dropped'. A copy that still lands later is noted as delivered by the mailbox. */
+  const boardDelivery = (text: string, isIdle: () => boolean, signal: AbortSignal) => new Promise<Delivery>(resolve => {
     const limit = Number(process.env.OPTCHAT_BOARD_DROP_MS) || 10_000;
     let idleFor = 0;
     const timer = setInterval(() => {
       let idle: boolean;
-      try { idle = isIdle(); } catch { return settle('dropped'); } // a session that has gone away
-      if (!idle) idleFor = 0; else if ((idleFor += 250) >= limit) settle('dropped');
+      try { idle = isIdle() && !settling; } catch { return done(); } // a session that has gone away
+      if (!idle) idleFor = 0; else if ((idleFor += 250) >= limit) done();
     }, 250);
     timer.unref();
-    const settle = (outcome: Delivery) => { clearInterval(timer); boardWaiting.delete(text); resolve(outcome); };
-    boardWaiting.set(text, settle);
-    try { pi.sendUserMessage(text, { deliverAs: 'steer', expandPromptTemplates: false }); }
-    catch (error) { clearInterval(timer); boardWaiting.delete(text); reject(error); }
+    const done = () => { clearInterval(timer); resolve('dropped'); };
+    signal.addEventListener('abort', () => clearInterval(timer), { once: true });
+    pi.sendUserMessage(text, { deliverAs: 'steer', expandPromptTemplates: false });
   });
+  /** User messages that are a second copy of a board message (an old steer Pi kept after an abort, sent again). */
+  const boardDuplicates = new WeakSet<object>();
   pi.on('message_end', event => {
-    if (event.message.role === 'user') boardWaiting.get(textContent(event.message.content))?.('arrived');
+    if (event.message.role !== 'user' || !active?.board) return;
+    if (active.board.mailbox.arrived(textContent(event.message.content)) === 'duplicate') boardDuplicates.add(event.message);
   });
   pi.on('message_end', async (event, ctx) => {
     if (!active || !runStarted) return;
@@ -567,6 +570,8 @@ export default function optchat(pi: ExtensionAPI) {
     } else if (message.role === 'user') {
       try {
         const text = textContent(message.content);
+        // A board message that arrived twice: the copy is dropped, as for reports below.
+        if (boardDuplicates.has(event.message)) return { message: { ...message, content: DUPLICATE_BOARD } };
         // A report is shown as our custom message, or sent as plain text before the first run has a prompt to reuse.
         if (bounded.role === 'custom' && bounded.customType === REPORT_TYPE || reports.some(r => !r.batch && r.text === text)) {
           // A report sent again after a lost steer can still arrive twice (Pi kept the old steer after an abort): drop the extra copy.
@@ -655,6 +660,10 @@ export default function optchat(pi: ExtensionAPI) {
   };
   pi.on('turn_end', (_event, ctx) => collectUsage(ctx));
   pi.on('agent_settled', async (_event, ctx) => {
+    settling = true;
+    try { await settled(ctx); } finally { settling = false; }
+  });
+  const settled = async (ctx: ExtensionContext) => {
     collectUsage(ctx);
     try { flush(); active?.inbox.dropReturned(); } catch (error) { fault = errorText(error); ctx.ui.notify(fault, 'error'); }
     // A report steered into this run that never reached it (Esc or a dequeue cleared Pi's queue) is sent again, now as its own turn.
@@ -675,7 +684,7 @@ export default function optchat(pi: ExtensionAPI) {
       }).catch(error => ctx.ui.notify(`Local checkpoint failed: ${errorText(error)}`, 'error'));
       await checkpoints;
     }
-  });
+  };
   registerReportRenderer(pi); registerNoteRenderer(pi);
   const [zoom, date] = memoryTools(() => required().memory, id => required().children.transcript(id) ?? otherTranscript(required().dir, id));
   pi.registerTool(zoom); pi.registerTool(date);

@@ -43,3 +43,5 @@ async function post(path, body) {
 export const answer = (question, text) => post('/api/answer', { question, answer: text });
 /** Sends a plain message to a thread's session. */
 export const message = (thread, text) => post('/api/message', { thread, text });
+/** Gives an item that could not be delivered another round of tries. */
+export const retry = id => post('/api/retry', { id });

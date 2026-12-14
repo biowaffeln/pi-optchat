@@ -160,3 +160,7 @@ body { display: flex; flex-direction: column; overflow: hidden; }
   .bv.open { grid-template-columns: minmax(0, 1fr) 0 min(var(--pane), 60vw); }
   .board { grid-template-columns: repeat(2, minmax(176px, 1fr)); }
 }
+
+/* "Try again" on an item that could not be delivered: inline, like a link. */
+.linkbtn { font: inherit; color: var(--accent-text); background: none; border: 0; padding: 0; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+.linkbtn:disabled { opacity: 0.5; cursor: default; }

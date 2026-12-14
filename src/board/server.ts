@@ -8,7 +8,7 @@ import { listBranches, liveStatus } from '../branch.ts';
 import { Ledger, type Thread } from '../ledger.ts';
 import { atomicWrite } from '../store.ts';
 import { machineId } from '../machine.ts';
-import { BoardError, Mailbox, readOutbox, repair, submit, type MailboxOptions, type Request, type Target } from './outbox.ts';
+import { BoardError, Mailbox, readOutbox, repair, retryItem, submit, type MailboxOptions, type Request, type Target } from './outbox.ts';
 import { boardView, type Session } from './view.ts';
 
 // The board's HTTP server (docs/board.md). It runs inside a Pi session on the profile; every session on a profile whose board
@@ -191,6 +191,11 @@ export class BoardServer {
     let body: unknown; try { body = JSON.parse(await readBody(req)); } catch (error) { if (error instanceof BoardError) throw error; throw new BoardError(400, 'Bad JSON.'); }
     if (!record(body)) throw new BoardError(400, 'Bad JSON.');
     const s = (key: string) => { const v = body[key]; if (typeof v !== 'string') throw new BoardError(400, `${key} is required.`); return v; };
+    if (url.pathname === '/api/retry') {
+      if (!await retryItem(this.profile, s('id'))) throw new BoardError(404, 'Nothing to try again: no such item, or it is not stuck.');
+      void this.push();
+      return json(res, 200, { id: body.id });
+    }
     let request: Request;
     if (url.pathname === '/api/answer') request = { kind: 'answer', request: s('request'), question: s('question'), answer: s('answer') };
     else if (url.pathname === '/api/message') request = { kind: 'message', request: s('request'), thread: s('thread'), text: s('text') };

@@ -24,7 +24,8 @@ type Line =
   | { type: 'claim'; id: string; branch: string; pid: number; machine?: string }
   | { type: 'delivered'; id: string; branch: string; pid: number }
   | { type: 'release'; id: string; branch: string; pid: number; reason: 'closed' | 'dropped' | 'failed' }
-  | { type: 'undeliverable'; id: string; reason: string };
+  | { type: 'undeliverable'; id: string; reason: string }
+  | { type: 'retry'; id: string };
 type Stamped = Line & { v: number; at: string };
 
 export interface Claim { branch: string; pid: number; machine?: string; at: string }
@@ -35,7 +36,7 @@ export interface Item {
   recorded?: string; message?: string; void?: string; claims: Claim[];
   /** When it was in a session's chat, and which session: final, whatever happens to that session later. */
   delivered?: string; deliveredBy?: string;
-  /** How many times Pi took it and then dropped it without it reaching the chat. */
+  /** How many tries were lost: Pi took it and dropped it before it reached the chat, or sending it threw. */
   dropped: number;
   /** Set after DROP_LIMIT drops: no session tries again. The answer itself stays recorded in the ledger. */
   undeliverable?: string;
@@ -58,6 +59,7 @@ function isLine(v: unknown): v is Stamped {
     case 'delivered': return str(v.branch) && Number.isInteger(v.pid);
     case 'release': return str(v.branch) && Number.isInteger(v.pid) && (v.reason === 'closed' || v.reason === 'dropped' || v.reason === 'failed');
     case 'undeliverable': return str(v.reason);
+    case 'retry': return true;
     default: return false;
   }
 }
@@ -91,10 +93,11 @@ export function readOutbox(profile: string): Item[] {
     else if (line.type === 'void') { if (!item.recorded && !item.void) item.void = line.reason; }
     else if (line.type === 'delivered') { if (!item.delivered) { item.delivered = line.at; item.deliveredBy = line.branch; } }
     else if (line.type === 'undeliverable') { if (!item.delivered) item.undeliverable ??= line.reason; }
+    else if (line.type === 'retry') { if (item.undeliverable) { item.undeliverable = undefined; item.dropped = 0; } }
     else if (line.type === 'release') {
       // A session that let go of its claim: it quit before the message reached the chat, Pi dropped it, or sending failed.
       item.claims = item.claims.filter(c => !(c.branch === line.branch && c.pid === line.pid));
-      if (line.reason === 'dropped') item.dropped++;
+      if (line.reason !== 'closed') item.dropped++;
     }
     else item.claims.push({ branch: line.branch, pid: line.pid, ...line.machine && { machine: line.machine }, at: line.at });
   }
@@ -132,6 +135,24 @@ export function boardMessage(thread: Thread, text: string) {
 }
 const noteText = (text: string) => `board message: ${text}`;
 const flat = (text: string) => text.replace(/\s+/g, ' ').trim();
+
+/** Whether the ledger holds this item's own write: the user's resolve or note with its text, made after the intent. */
+function inLedger(ledger: Ledger, item: Item) {
+  let events: ReturnType<typeof parseEvents> = [];
+  try { events = parseEvents(readFileSync(ledger.log, 'utf8')); } catch { return false; }
+  if (item.kind === 'answer') return events.some(e => e.type === 'resolve' && e.question === item.question && e.by === 'user' && e.answer === flat(item.answer!) && e.at >= item.at);
+  return events.some(e => e.type === 'note' && e.thread === item.thread && e.by === 'user' && e.text === flat(noteText(item.text!)) && e.at >= item.at);
+}
+/** Marks an undeliverable item for another round of tries (POST /api/retry). False when there is no such item, or it is not
+ * undeliverable. */
+export function retryItem(profile: string, id: string, now = () => new Date()) {
+  return withLock(outboxLock(profile), () => `board retry by PID ${process.pid}`, () => {
+    const item = readOutbox(profile).find(i => i.id === id);
+    if (!item?.undeliverable) return false;
+    append(profile, { type: 'retry', id }, now());
+    return true;
+  });
+}
 
 /** Records an item whose intent is written: the answer as the user's `resolve`, a message as a
  * note, then `recorded` with the exact text to deliver; or `void` when the ledger refuses it. Call under the outbox lock. An
@@ -206,6 +227,9 @@ export async function submit(profile: string, request: Request, target: Target =
       try { await finish(profile, new Ledger(profile, now), item, now); } catch { /* still failing */ }
       if (item.recorded) return item;
       if (item.void) throw new BoardError(409, item.void);
+      // The ledger has it but the outbox could not say so: never voided (that would drop a recorded answer), and the intent is
+      // finished by the next repair, which marks it recorded and lets a session deliver it.
+      if (inLedger(new Ledger(profile, now), item)) return item;
       const reason = `The ledger could not record it: ${error instanceof Error ? error.message : String(error)}`;
       append(profile, { type: 'void', id: item.id, reason }, now());
       throw new BoardError(500, `${reason}. Nothing was recorded; try again.`);
@@ -262,9 +286,10 @@ export type Delivery = 'arrived' | 'dropped';
 export interface MailboxOptions {
   /** This session's branch id. */
   branch: string;
-  /** Sends the text into the session (pi.sendUserMessage, steered) and settles once it is in the chat ('arrived') or Pi let go
-   * of it ('dropped'). Returning nothing means it is in the chat already. Throwing means it was never sent. */
-  deliver: (text: string) => void | Delivery | Promise<Delivery>;
+  /** Sends the text into the session (pi.sendUserMessage, steered). It may settle 'dropped' when Pi let go of it, or
+   * 'arrived'; returning nothing means it is in the chat already. Otherwise the mailbox waits for `arrived(text)`. Throwing
+   * means it was never sent. `signal` aborts once the mailbox stops waiting, so the caller can drop its own watch. */
+  deliver: (text: string, signal: AbortSignal) => void | Delivery | Promise<Delivery>;
   /** Whether the session can take input now (not closing, importing or undoing). */
   ready: () => boolean;
   warn?: (text: string) => void;
@@ -272,7 +297,7 @@ export interface MailboxOptions {
   interval?: number;
   now?: () => Date;
   alive?: (pid: number) => boolean;
-  /** How long this session waits before sending again an item Pi dropped: doubles per drop from this. */
+  /** How long this session waits before trying again an item whose try was lost: doubles per lost try from this. */
   backoff?: number;
 }
 
@@ -286,15 +311,27 @@ export class Mailbox {
   private closed = false;
   private stop!: () => void;
   private readonly stopped = new Promise<'closed'>(resolve => { this.stop = () => resolve('closed'); });
-  /** Items this session saw dropped, and when it may try them again. */
+  /** Items this session lost a try of, and when it may try them again. */
   private readonly retryAt = new Map<string, number>();
+  /** Items this session sent whose copy has not reached its chat yet, by text, oldest first; and how many copies arrived. */
+  private readonly sent = new Map<string, string[]>();
+  private readonly got = new Map<string, number>();
+  /** The item being waited for now. */
+  private waiting?: { id: string; arrive: () => void };
   constructor(private readonly profile: string, private readonly options: MailboxOptions) {}
   start() {
+    // A new session gives items earlier sessions gave up on another round of tries.
+    void this.revive().catch(() => {}).finally(() => { void this.tick(); });
     const interval = this.options.interval ?? 500;
     this.timer = setInterval(() => { void this.tick(); }, interval);
     this.timer.unref();
-    void this.tick();
     return this;
+  }
+  private async revive() {
+    if (!this.items().some(i => i.undeliverable)) return;
+    await withLock(outboxLock(this.profile), () => `board retry by PID ${process.pid}`, () => {
+      for (const item of readOutbox(this.profile).filter(i => i.undeliverable)) append(this.profile, { type: 'retry', id: item.id }, this.now());
+    });
   }
   private tick() {
     if (this.running || this.closed) return this.running;
@@ -303,11 +340,14 @@ export class Mailbox {
     return this.running;
   }
   private now() { return this.options.now?.() ?? new Date(); }
-  private eligible(item: Item) {
+  private eligible(item: Item, items: Item[]) {
     const { branch, grace = GRACE_MS, alive } = this.options;
     if ((this.retryAt.get(item.id) ?? 0) > this.now().getTime()) return false;
     if (item.to === branch || !item.to) return true;
     if (!processAlive(item.toPid, item.machine, alive)) return true;
+    // The session it is meant for is alive and busy delivering another item: it takes this one next. The grace fallback is
+    // for a session that never claims (an older OptChat), not for one working through its queue.
+    if (items.some(i => i.id !== item.id && !i.delivered && i.claims.some(c => c.branch === item.to && standing(c, alive)))) return false;
     return this.now().getTime() - Date.parse(item.recorded ?? item.at) >= grace;
   }
   private open(item: Item) {
@@ -322,38 +362,74 @@ export class Mailbox {
     return this.cached.items;
   }
   private log(line: Line) { return withLock(outboxLock(this.profile), () => `board delivery by PID ${process.pid}`, () => append(this.profile, line, this.now())); }
+  /** A user message reached this session's chat: 'board' when it is the copy of an item this session sent (the one being
+   * waited for, or one whose try was given up and that landed late, which is then logged delivered), 'duplicate' when every
+   * item sent with that text has arrived already (an old steer Pi kept after an abort, sent again), else undefined. */
+  arrived(text: string): 'board' | 'duplicate' | undefined {
+    const ids = this.sent.get(text);
+    if (ids?.length) {
+      const id = ids.shift()!;
+      if (!ids.length) this.sent.delete(text);
+      this.got.set(text, (this.got.get(text) ?? 0) + 1);
+      if (this.waiting?.id === id) this.waiting.arrive();
+      else void this.landed(id).catch(error => this.options.warn?.(`OptChat could not note a board delivery: ${error instanceof Error ? error.message : String(error)}`));
+      return 'board';
+    }
+    return this.got.has(text) ? 'duplicate' : undefined;
+  }
+  /** A copy whose try was given up landed after all: logged delivered, so no session sends it again. */
+  private async landed(id: string) {
+    this.retryAt.delete(id);
+    await withLock(outboxLock(this.profile), () => `board delivery by PID ${process.pid}`, () => {
+      const item = readOutbox(this.profile).find(i => i.id === id);
+      if (item && !item.delivered) append(this.profile, { type: 'delivered', id, branch: this.options.branch, pid: process.pid }, this.now());
+    });
+  }
   /** One look at the outbox (a stat, and a read only when it changed), then at most one item sent and waited for. */
   async check() {
     if (this.closed || !this.options.ready()) return;
     const grace = this.options.grace ?? GRACE_MS;
     // Half-done intents (a server that died mid-write) are finished by whoever sees them first once they are old enough.
     if (this.items().some(i => !i.recorded && !i.void && this.now().getTime() - Date.parse(i.at) >= grace)) await repair(this.profile, grace, () => this.now());
-    if (!this.items().some(i => this.open(i) && this.eligible(i))) return;
+    const seen = this.items();
+    if (!seen.some(i => this.open(i) && this.eligible(i, seen))) return;
     // Claimed under the lock after a fresh read, so two sessions never both take it; sent outside it, since the wait for the
     // chat can last a whole turn.
     const item = await withLock(outboxLock(this.profile), () => `board delivery by PID ${process.pid}`, () => {
       if (this.closed || !this.options.ready()) return undefined;
-      const next = readOutbox(this.profile).find(i => this.open(i) && this.eligible(i));
+      const all = readOutbox(this.profile), next = all.find(i => this.open(i) && this.eligible(i, all));
       if (next) append(this.profile, { type: 'claim', id: next.id, branch: this.options.branch, pid: process.pid, machine: machineId() }, this.now());
       return next;
     });
     if (!item) return;
-    const mine = { id: item.id, branch: this.options.branch, pid: process.pid };
+    const mine = { id: item.id, branch: this.options.branch, pid: process.pid }, text = item.message!;
+    const ids = this.sent.get(text) ?? [];
+    if (!ids.includes(item.id)) this.sent.set(text, [...ids, item.id]);
+    const arrival = new Promise<'arrived'>(resolve => { this.waiting = { id: item.id, arrive: () => resolve('arrived') }; });
+    const watch = new AbortController();
     let outcome: Delivery | 'closed';
-    try { outcome = await Promise.race([Promise.resolve(this.options.deliver(item.message!)).then(r => r ?? 'arrived'), this.stopped]); }
-    catch (error) {
-      await this.log({ type: 'release', ...mine, reason: 'failed' });
+    try {
+      const result = this.options.deliver(text, watch.signal);
+      // Nothing returned: it is in the chat already (a deliver that adds it directly).
+      if (result === undefined || result === 'arrived') this.arrived(text);
+      outcome = await Promise.race([arrival, Promise.resolve(result).then(r => r ?? 'arrived'), this.stopped]);
+    } catch (error) {
+      await this.lost(item, 'failed');
       throw error;
-    }
+    } finally { watch.abort(); this.waiting = undefined; }
     if (outcome === 'arrived') return this.log({ type: 'delivered', ...mine });
     if (outcome === 'closed') return this.log({ type: 'release', ...mine, reason: 'closed' });
-    // Dropped: given up after DROP_LIMIT drops (the answer is still in the ledger), else tried again later.
-    const drops = item.dropped + 1, backoff = this.options.backoff ?? 5000;
-    await this.log({ type: 'release', ...mine, reason: 'dropped' });
-    if (drops >= DROP_LIMIT) {
-      await this.log({ type: 'undeliverable', id: item.id, reason: `Pi dropped it ${drops} times before it reached the chat` });
-      this.options.warn?.(`A board ${item.kind} for ${item.thread} could not be delivered after ${drops} tries.${item.kind === 'answer' ? ' It is recorded in the ledger; tell the agent in chat.' : ''}`);
-    } else this.retryAt.set(item.id, this.now().getTime() + backoff * 2 ** (drops - 1));
+    await this.lost(item, 'dropped');
+  }
+  /** A try that was lost: released, tried again after a backoff, and given up after DROP_LIMIT lost tries (the answer itself
+   * stays in the ledger). A copy that lands later is still logged delivered (`arrived`). */
+  private async lost(item: Item, reason: 'dropped' | 'failed') {
+    const tries = item.dropped + 1, backoff = this.options.backoff ?? 5000;
+    await this.log({ type: 'release', id: item.id, branch: this.options.branch, pid: process.pid, reason });
+    if (tries >= DROP_LIMIT) {
+      await this.log({ type: 'undeliverable', id: item.id, reason: `${reason === 'dropped' ? 'Pi dropped it' : 'sending it failed'} ${tries} times before it reached the chat` });
+      this.options.warn?.(`A board ${item.kind} for ${item.thread} could not be delivered after ${tries} tries.${item.kind === 'answer' ? ' It is recorded in the ledger; tell the agent in chat, or try again from the board.' : ''}`);
+    } else this.retryAt.set(item.id, this.now().getTime() + backoff * 2 ** (tries - 1));
   }
   /** Stops looking. An item sent but not yet in the chat is released, so the next session sends it again. */
   async close() {
