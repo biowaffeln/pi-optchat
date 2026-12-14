@@ -92,7 +92,6 @@ A new session picks its profile in this order: the profile a resumed session is 
 | `/optchat usage` | Token usage and cost estimates. |
 | `/optchat activity` | Memory gauge: view size, summaries catching up, running agents. |
 | `/optchat ledger` | Open threads: status, agents, links and open questions ([docs/ledger.md](docs/ledger.md)). `/optchat ledger all` adds the done ones. |
-| `/optchat answer [thread] [question] [answer]` | Answer an open ledger question; the answer is recorded and sent to the agent. Alone, it picks from the open questions. |
 | `/optchat board [stop\|port <n>]` | A local web board of the ledger at `http://127.0.0.1:4590/`, where questions can be answered ([docs/board.md](docs/board.md)). |
 | `/optchat instructions` | Edit this profile's `AGENTS.md`. |
 | `/optchat browse` | Open a readable snapshot of memory: the shape of what the model sees, summaries you can open down to the original messages, and search that shows where each message is folded. Run again to refresh. |

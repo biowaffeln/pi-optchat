@@ -116,7 +116,7 @@ export function boardMessage(thread: Thread, text: string) {
 const noteText = (text: string) => `board message: ${text}`;
 const flat = (text: string) => text.replace(/\s+/g, ' ').trim();
 
-/** Records an item whose intent is written: the answer as the user's `resolve` (what /optchat answer writes), a message as a
+/** Records an item whose intent is written: the answer as the user's `resolve`, a message as a
  * note, then `recorded` with the exact text to deliver; or `void` when the ledger refuses it. Call under the outbox lock. An
  * intent left by a crash is finished the same way: if the ledger has a matching user event from after the intent, that was
  * this one's write and it is only marked. */

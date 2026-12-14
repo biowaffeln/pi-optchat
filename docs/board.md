@@ -31,7 +31,7 @@ Live updates: while a page is connected, the server rebuilds the state every hal
 
 ## How an answer gets to a session
 
-The ledger has no session ids: threads belong to the profile. The board's job is to record the answer exactly once, the way `/optchat answer` does, and get the same `[ledger answer]` message into one live session exactly once. It does that through a per-profile outbox, `board/outbox.jsonl`, written under the lock `board.sock` (append with fsync, like the ledger's log). Its lines:
+The ledger has no session ids: threads belong to the profile. The board's job is to record the answer exactly once and get one `[board answer]` message into one live session exactly once. It does that through a per-profile outbox, `board/outbox.jsonl`, written under the lock `board.sock` (append with fsync, like the ledger's log). Its lines:
 
 | `type` | Fields | Written by |
 | --- | --- | --- |
@@ -43,20 +43,33 @@ The ledger has no session ids: threads belong to the profile. The board's job is
 | `delivered` | `id`, `branch`, `pid` | that session, right after handing it to Pi; final |
 
 1. **Intent.** The server appends `answer` (or `message`) with the browser's request id, and `to`: the session that should get it. That is the live session whose process recorded the thread's latest run; else a live session in the thread's `cwd`; else the oldest live session; else none.
-2. **Record.** Still under the outbox lock, it writes the answer into the ledger through `Ledger.apply({ type: 'resolve', … }, 'user')`, the same call `/optchat answer` makes, then appends `recorded`. If the ledger refuses (someone answered first), it appends `void` and the browser gets a 409 with who answered and what. A message is recorded as a ledger `note` by `user` (`board message: …`) so it shows in the thread's log.
-3. **Deliver.** Every OptChat session on the profile reads the outbox every half second (a small file; nothing to do most of the time). A session takes a recorded, unclaimed item when it is the one named in `to`, or `to` is gone (its PID is dead), or nobody took it within 15 seconds (`to` might run an older OptChat without the outbox). Under the lock it re-reads the outbox, appends `claim` with its branch and PID, sends the message with `pi.sendUserMessage(…, { deliverAs: 'steer' })`, exactly as `/optchat answer` does, and appends `delivered`. Deduplication is by item (one per request id), never by message text: the same words sent twice are two messages. The message: it starts a turn when idle and is steered into the running turn when busy. A session never claims while it is closing, mid-import or mid-undo, since its input hook would drop the message then.
+2. **Record.** Still under the outbox lock, it writes the answer into the ledger through `Ledger.apply({ type: 'resolve', … }, 'user')`, the same call the agent's `ledger resolve` makes, but by `user`, then appends `recorded` with the exact text to deliver. If the ledger refuses (someone answered first), it appends `void` and the browser gets a 409 with who answered and what. A message is recorded as a ledger `note` by `user` (`board message: …`) so it shows in the thread's log.
+3. **Deliver.** Every OptChat session on the profile reads the outbox every half second (a small file; nothing to do most of the time). A session takes a recorded, unclaimed item when it is the one named in `to`, or `to` is gone (its PID is dead), or nobody took it within 15 seconds (`to` might run an older OptChat without the outbox). Under the lock it re-reads the outbox, appends `claim` with its branch and PID, sends the message with `pi.sendUserMessage(…, { deliverAs: 'steer' })` and appends `delivered`. The outbox's `delivered` line is the only delivery mark: nothing reads the message on its way in. Deduplication is by item (one per request id), never by message text: the same words sent twice are two messages. The message: it starts a turn when idle and is steered into the running turn when busy. A session never claims while it is closing, mid-import or mid-undo, since its input hook would drop the message then.
 
 The cases:
 
 - **No session open.** The answer is recorded (the ledger has it) and waits in the outbox; the next session that opens on the profile delivers it on its first check. With the server inside a session this happens when the serving session closes between record and delivery.
 - **Two sessions.** One claim under the lock: the second to look finds the first one's claim or delivery and skips. A logged delivery stays final when its session exits or crashes later; no other session sends it again. `to` makes the right one go first; the 15-second fallback stops an answer from waiting on a session that can't take it.
-- **The same answer twice.** The browser sends a request id with each answer. A repeated id gets the first request's result, recorded once. A second answer to the same question (another tab, or `/optchat answer` meanwhile) is refused by the ledger, so it is voided and never delivered.
+- **The same answer twice.** The browser sends a request id with each answer. A repeated id gets the first request's result, recorded once. A second answer to the same question (another tab, or the agent resolving it meanwhile) is refused by the ledger, so it is voided and never delivered.
 - **The server crashes between intent and record.** The intent has neither `recorded` nor `void`. The next server start, a retry with the same request id, or any session that finds it older than 15 seconds finishes it under the lock: if the question is still open it is resolved now; if the ledger already has an answer by `user` with the same text given after the intent, that was this one (the crash came after the ledger write) and it is marked `recorded`; anything else is voided.
 - **The session crashes between claim and delivery.** A claim without `delivered` whose PID is gone (on this computer) is taken over and sent by the next session. A claim from another computer stands, since its PID can't be checked here.
 
-So an answer is in the ledger once, and in the chat once, as long as some OptChat session eventually opens on the profile. Gaps shared with `/optchat answer` and typed input: a steered message reaches a busy turn at its next step, and a turn that makes no more tool calls gets it as a turn of its own right after; one the user takes back with Esc goes back to the editor, and the outbox counts it as delivered. A session killed right after logging `delivered` but before its turn reached the message loses it (the answer itself is still in the ledger). Sessions only stat the outbox each tick and read it when it changed; past 400 finished (delivered or voided) items the server rewrites it keeping the newest 200 and everything still on its way.
+So an answer is in the ledger once, and in the chat once, as long as some OptChat session eventually opens on the profile. Gaps shared with typed input: a steered message reaches a busy turn at its next step, and a turn that makes no more tool calls gets it as a turn of its own right after; one the user takes back with Esc goes back to the editor, and the outbox counts it as delivered. A session killed right after logging `delivered` but before its turn reached the message loses it (the answer itself is still in the ledger). Sessions only stat the outbox each tick and read it when it changed; past 400 finished (delivered or voided) items the server rewrites it keeping the newest 200 and everything still on its way.
 
-**Board answers and `/optchat answer` differ in one thing.** `/optchat answer` runs in the session that takes the answer, so it records the resolve only once the agent has the message. The board records it when the user answers, because the session that will take it may not be open yet; the outbox then guarantees delivery. Both share the answer parsing (`answerChoice`: an option's label first, then its number), and the page sends question ids and the option's label, never positions.
+**The answer is recorded when the user answers, not when the agent reads it.** The session that will take it may not be open yet, and the outbox then guarantees delivery; if a delivery fails the answer stays recorded and the outbox tries again, so the ledger never shows a question open for an answer the board reported as recorded, or the reverse. If the delivered message is later dropped or taken back in Pi (Esc, `/undo`, a turn that fails), the ledger still says resolved; that is accepted, and the user can say so in chat.
+
+The page sends question ids and the option's label, never positions, and the server matches it with `answerChoice` (an option's label first, then its number).
+
+The message a session gets is one plain user message, fixed when the answer is recorded:
+
+```
+[board answer] My answer to q4 on thread t3 "Live rebuild and swap":
+> Delete Live-old-v5.caissaref?
+Delete it
+(Sent from the OptChat board and already recorded in the ledger as resolved; no ledger resolve needed. Act on it.)
+```
+
+The prompt tells the agent such a message is resolved already, and that an answer typed in plain chat still needs `ledger resolve` from it.
 
 ## HTTP API
 
@@ -68,7 +81,7 @@ All under `http://127.0.0.1:<port>`. Every `/api/*` request needs the start's to
 | `GET /api/hello` | `{ profile, port, pid }`: how a second start finds the first. Needs no token (it says nothing private). |
 | `GET /api/state` | The whole state: `{ profile, now, sessions, threads }`. A thread: `id`, `title`, `status`, `column` (`running`, `needs-you`, `in-review`, `done`; a thread with an open question is in `needs-you` whatever its status, `parked` goes with `done`), `cwd`, `created`, `updated`, `questions` (`id`, `text`, `options`, `recommendation`, `asked`, `waiting` as "14h", `answered`, `answer`, `answeredBy`), `runs` (`id`, `title`, `state`, `started`, `ended`, `gone`), `links`, `log` (`at`, `text`, `type`, `by`, and `status` for create, status and close lines), `outbox` (this thread's board answers and messages with `state`: `recording`, `waiting`, `delivering`, `delivered`, `void`, and `to`/`by`). |
 | `GET /api/events?token=` | Server-Sent Events: `state` with the same JSON, now and on every change. |
-| `POST /api/answer` | `{ request, question, answer }`. `200 { id, thread, to }`; `409` already answered, or a request id reused with a different body (the same body is a retry and gets the first result); `404` no such question; `400` bad input. An option's number or label becomes the option, as in `/optchat answer`. |
+| `POST /api/answer` | `{ request, question, answer }`. `200 { id, thread, to }`; `409` already answered, or a request id reused with a different body (the same body is a retry and gets the first result); `404` no such question; `400` bad input. An option's label (any case) becomes the option, else its number does: with options `3`, `5`, `10`, the answer `3` is the option `3`. |
 | `POST /api/message` | `{ request, thread, text }`: a plain message to the thread's session, `[board message] On thread t3 "title": …`, recorded as a note on the thread. |
 
 ## Security

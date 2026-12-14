@@ -35,7 +35,7 @@ test('an answer is recorded once as the user\'s resolve; the same request again 
   const first = await submit(dir, { kind: 'answer', request: 'r1', question: 'q1', answer: '2' });
   assert.equal(first.answer, 'Keep it', 'an option number becomes the option');
   assert.ok(first.recorded);
-  assert.match(first.message!, /^\[ledger answer\] My answer to q1 on thread t1 "Live rebuild":\n> Delete the old copy\?\nKeep it\n/);
+  assert.match(first.message!, /^\[board answer\] My answer to q1 on thread t1 "Live rebuild":\n> Delete the old copy\?\nKeep it\n/);
   const again = await submit(dir, { kind: 'answer', request: 'r1', question: 'q1', answer: '2' });
   assert.equal(again.id, first.id, 'a retry gets the first request\'s item');
   await assert.rejects(submit(dir, { kind: 'answer', request: 'r2', question: 'q1', answer: 'Delete it' }), (e: unknown) => e instanceof BoardError && e.status === 409 && /already answered by you: Keep it/.test(e.message));
@@ -58,7 +58,7 @@ test('with no session open the answer waits, and the next session to open delive
   const later = mailbox(dir, 'b-later');
   await later.box.check(); await later.box.check();
   assert.equal(later.delivered.length, 1);
-  assert.match(later.delivered[0], /^\[ledger answer\] My answer to q1/);
+  assert.match(later.delivered[0], /^\[board answer\] My answer to q1/);
   const another = mailbox(dir, 'b-other');
   await another.box.check();
   assert.equal(another.delivered.length, 0, 'a claim by a live session stands');

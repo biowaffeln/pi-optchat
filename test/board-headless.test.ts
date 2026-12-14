@@ -106,13 +106,13 @@ test('/optchat board serves the board; an answer from the browser is recorded on
     const res = await post(port, '/api/answer', token, { request: 'browser-1', question: 'q1', answer: 'Keep it' });
     assert.equal(res.status, 200, res.body);
     const main = () => pi.sent.filter(m => m.includes('You are OptChat'));
-    assert.ok(await until(() => main().some(m => m.includes('[ledger answer] My answer to q1 on thread t1'))), 'the answer reaches the model as a turn');
+    assert.ok(await until(() => main().some(m => m.includes('[board answer] My answer to q1 on thread t1'))), 'the answer reaches the model as a turn');
     const q = new Ledger(dir).state().threads[0].questions[0];
     assert.deepEqual([q.answer, q.answeredBy], ['Keep it', 'user']);
     const retry = await post(port, '/api/answer', token, { request: 'browser-1', question: 'q1', answer: 'Keep it' });
     assert.equal(retry.status, 200, 'a retried request gets its first result');
     await new Promise(r => setTimeout(r, 1500));
-    assert.equal(main().filter(m => m.includes('[ledger answer]')).length >= 1, true);
+    assert.equal(main().filter(m => m.includes('[board answer]')).length >= 1, true);
     assert.equal(readOutbox(dir).length, 1); assert.equal(readOutbox(dir)[0].claims.length, 1, 'delivered once');
     const msg = await post(port, '/api/message', token, { request: 'browser-2', thread: 't1', text: 'also clean up the tmp folder' });
     assert.equal(msg.status, 200, msg.body);
@@ -128,11 +128,20 @@ test('an answer recorded while no session is open is delivered when the next one
   await ledger.apply({ type: 'ask', thread: 't1', text: 'Ship it?' });
   const { submit } = await import('../src/board/outbox.ts');
   await submit(dir, { kind: 'answer', request: 'r1', question: 'q1', answer: 'yes, ship it' });
+  // Recorded before any session runs: the ledger has it as the user's, and the outbox holds it for the next session.
+  const q = new Ledger(dir).state().threads[0].questions[0];
+  assert.deepEqual([q.answer, q.answeredBy], ['yes, ship it', 'user']);
+  assert.equal(readOutbox(dir)[0].delivered, undefined);
   const pi = await headless('rpc', { flag: 'later' });
   try {
-    const main = () => pi.sent.filter(m => m.includes('You are OptChat') && m.includes('[ledger answer] My answer to q1'));
+    const main = () => pi.sent.filter(m => m.includes('You are OptChat') && m.includes('[board answer] My answer to q1'));
     assert.ok(await until(() => main().length > 0), 'delivered on open');
+    // One plain user message: the thread, the quoted question, the answer, and that it is recorded already.
+    const text = JSON.stringify('[board answer] My answer to q1 on thread t1 "Waiting thread":\n> Ship it?\nyes, ship it\n'
+      + '(Sent from the OptChat board and already recorded in the ledger as resolved; no ledger resolve needed. Act on it.)').slice(1, -1);
+    assert.ok(main()[0].includes(text), 'the agent gets the message as it was recorded');
     assert.equal(readOutbox(dir)[0].claims.length, 1);
+    assert.ok(readOutbox(dir)[0].delivered, 'the outbox marks it delivered');
   } finally { await pi.close(); }
   const second = await headless('rpc', { flag: 'later' });
   try {
@@ -155,7 +164,7 @@ test('a one-shot print run neither claims nor serves: a waiting answer stays for
   try {
     await pi.ask('hello');
     await new Promise(r => setTimeout(r, 1500));
-    assert.ok(!pi.sent.some(m => m.includes('[ledger answer] My answer')), 'the answer is not run in the print session');
+    assert.ok(!pi.sent.some(m => m.includes('[board answer] My answer')), 'the answer is not run in the print session');
     assert.equal(readOutbox(dir)[0].claims.length, 0);
     await pi.ask('/optchat board');
     assert.match(pi.notes.at(-1) ?? '', /needs an interactive or RPC session/);

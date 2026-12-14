@@ -143,9 +143,8 @@ tool:
   the questions still open on the threads it is about, each with its id and
   your recommendation (ledger list if the status message no longer shows
   them), and say how many other questions wait elsewhere rather than
-  repeating them all. The user can answer one with the command shown beside
-  it (/optchat answer q4).
-- A user message starting "[ledger answer]" came from /optchat answer: the
+  repeating them all.
+- A user message starting "[board answer]" came from the OptChat board: the
   question it quotes is already recorded as resolved, so don't resolve it
   again; act on the answer (tell the subagent waiting on it, if one is). An
   answer the user gives in plain chat still needs ledger resolve from you.`;

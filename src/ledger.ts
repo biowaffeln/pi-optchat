@@ -22,7 +22,7 @@ export const RECORDED_RUN_STATES: readonly RunState[] = ['running', 'paused', 'c
 export const LOG_LINES = 30;
 const VERSION = 1;
 
-/** `answeredBy`: the `by` of the resolve event, `user` for /optchat answer. Logs from before it was kept fold the same way, since every event has a `by`. */
+/** `answeredBy`: the `by` of the resolve event, `user` for an answer from the board. Logs from before it was kept fold the same way, since every event has a `by`. */
 export interface Question { id: string; text: string; recommendation?: string; options?: string[]; asked: string; answered?: string; answer?: string; answeredBy?: string }
 export interface Link { ref: string; label?: string }
 /** `pid`: the process whose session runs it, so a reader can tell a run whose session died from one still going. `machine`: the
@@ -160,11 +160,11 @@ export type Change =
 
 const clean = (text: string | undefined) => text?.replace(/\s+/g, ' ').trim() || undefined;
 
-/** A resolve of a question that has its answer already: the tool turns it into a harmless reply, /optchat answer into an error. */
+/** A resolve of a question that has its answer already: the tool turns it into a harmless reply, the board into a refusal. */
 export class AlreadyAnswered extends Error {
   constructor(readonly question: Question) { super(`${question.id} was already answered${question.answeredBy ? ` by ${who(question.answeredBy)}` : ''}: ${question.answer}`); }
 }
-const who = (by: string) => by === 'user' ? 'the user (/optchat answer)' : by === 'optchat' ? 'OptChat' : `the ${by}`;
+const who = (by: string) => by === 'user' ? 'the user' : by === 'optchat' ? 'OptChat' : `the ${by}`;
 
 /** One profile's ledger. Writes go through one queue per process and the profile's ledger lock across processes. */
 export class Ledger {
@@ -278,8 +278,6 @@ export function seenRun(run: ThreadRun, alive: (pid: number) => boolean = pidAli
 const isLive = (run: ThreadRun) => run.state === 'running' || run.state === 'paused';
 export const openQuestions = (thread: Thread) => thread.questions.filter(q => !q.answered);
 const OPTIONS = 4;
-/** The command that answers an open question. By question id, since those are unique across the ledger. */
-export const answerHint = (q: Question) => `/optchat answer ${q.id}`;
 const questionLine = (q: Question, max: number, full: boolean) => {
   const options = q.options ?? [], shown = full ? options : options.slice(0, OPTIONS);
   return `${q.id}: ${quote(q.text, max)}${shown.length ? ` [${shown.map(o => quote(o, full ? 200 : 40)).join(' / ')}${shown.length < options.length ? ` / +${options.length - shown.length} more` : ''}]` : ''}${q.recommendation ? ` (rec: ${quote(q.recommendation, max)})` : ''}`;
@@ -301,7 +299,7 @@ export function renderThread(thread: Thread, { full = false, now = new Date(), a
     const shown = full ? thread.links : thread.links.slice(-5), ref = (text: string) => full ? text : quote(text, 80);
     lines.push(`  links: ${shown.map(l => l.label ? `${l.label} ${ref(l.ref)}` : ref(l.ref)).join(', ')}${shown.length < thread.links.length ? ` (+${thread.links.length - shown.length} earlier)` : ''}`);
   }
-  for (const q of openQuestions(thread)) lines.push(`  open ${questionLine(q, max, full)} · ${answerHint(q)}`);
+  for (const q of openQuestions(thread)) lines.push(`  open ${questionLine(q, max, full)}`);
   if (full) {
     for (const q of thread.questions.filter(q => q.answered)) lines.push(`  answered ${q.id}: ${quote(q.text, max)} → ${q.answer}`);
     if (thread.log.length) lines.push('  log:', ...thread.log.map(l => `    ${day(l.at, now)} ${l.text}`));
@@ -410,13 +408,13 @@ export const ledgerTool = (ledger: () => Ledger) => ({ name: 'ledger', label: 'T
       if (!thread) throw new Error(`No ledger thread ${args.thread}. Threads: ${l.state().threads.map(t => t.id).join(', ') || 'none'}.`);
       return result(renderThread(thread, { full: true }));
     }
-    // A question the user answered with /optchat answer is resolved already; resolving it again changes nothing and is no error.
+    // A question the user answered on the board is resolved already; resolving it again changes nothing and is no error.
     try { return result(renderThread(await l.apply(toChange(args as LedgerArgs & { action: WriteAction }), 'agent'))); }
     catch (error) { if (error instanceof AlreadyAnswered && error.question.answeredBy === 'user') return result(`${error.message}. Nothing changed.`); throw error; }
   },
 });
 
-// /optchat answer: the user answers an open question directly.
+// Answers the user gives on the board (docs/board.md).
 
 /** How long since `iso`, roughly: "45m", "13h", "2d 4h". */
 export function waited(iso: string, now = new Date()) {
@@ -427,22 +425,6 @@ export function waited(iso: string, now = new Date()) {
   if (hours < 24) return `${hours}h`;
   return `${Math.floor(hours / 24)}d${hours % 24 ? ` ${hours % 24}h` : ''}`;
 }
-export interface Pending { thread: Thread; question: Question }
-/** Every open question, those on threads waiting on the user first (status order), oldest first within a thread. Done threads
- * come last: close refuses an open question, but another writer's log may leave one. */
-export function pendingQuestions(state: LedgerState): Pending[] {
-  return [...notDone(state), ...state.threads.filter(t => t.status === 'done')].flatMap(thread => openQuestions(thread).map(question => ({ thread, question })));
-}
-const numberedOptions = (q: Question) => q.options?.length ? ` [${q.options.map((o, i) => `${i + 1} ${quote(o, 60)}`).join(' / ')}]` : '';
-/** One open question as /optchat answer lists it: the thread, the wait, the question with numbered options, the command. */
-export function pendingLine({ thread, question: q }: Pending, now = new Date()) {
-  return `${q.id} · ${thread.id} ${quote(thread.title, 80)} · waiting ${waited(q.asked, now)}\n  ${quote(q.text, 300)}${numberedOptions(q)}${q.recommendation ? ` (rec: ${quote(q.recommendation, 120)})` : ''}\n  ${answerHint(q)} <answer>`;
-}
-/** What /optchat answer prints where there is no picker (RPC, print). */
-export function answerList(state: LedgerState, now = new Date()) {
-  const pending = pendingQuestions(state);
-  return pending.length ? [`Open questions (${pending.length}):`, ...pending.map(p => pendingLine(p, now))].join('\n') : 'No open questions in the ledger.';
-}
 /** An answer typed as an option's label (any case) or, failing that, its number is that option; anything else is the answer as
  * typed. The label goes first: with options 3, 5 and 10, "3" is the option "3", not the third one. */
 export function answerChoice(q: Question, text: string) {
@@ -452,44 +434,10 @@ export function answerChoice(q: Question, text: string) {
   if (/^\d+$/.test(trimmed) && Number(trimmed) >= 1 && Number(trimmed) <= options.length) return options[Number(trimmed) - 1];
   return trimmed;
 }
-const answeredText = (q: Question) => `${q.id} was already answered by ${q.answeredBy === 'user' ? 'you' : who(q.answeredBy ?? 'agent')}: ${q.answer}`;
-/** `/optchat answer <thread|question> [question id] <answer>` against the ledger: which question, and the answer to record.
- * Throws a plain error for unknown ids, a missing answer, or a question with its answer already. */
-export function findAnswer(state: LedgerState, args: string): Pending & { answer: string } {
-  const [, given = '', rest = ''] = /^\s*(\S*)\s*([^]*)$/.exec(args) ?? [], first = given.toLowerCase();
-  const finish = (pending: Pending, text: string) => {
-    if (!text.trim()) throw new Error(`Give the answer after the id: ${answerHint(pending.question)} <answer>`);
-    return { ...pending, answer: answerChoice(pending.question, text) };
-  };
-  if (/^q\d+$/.test(first)) {
-    const found = questionOf(state.threads, first);
-    if (!found) throw new Error(`No question ${first} in the ledger.`);
-    if (found.question.answered) throw new Error(`${answeredText(found.question)}.`);
-    return finish(found, rest);
-  }
-  if (!/^t\d+$/.test(first)) throw new Error('Start with a thread id or question id: /optchat answer t3 <answer>, or /optchat answer alone to pick a question.');
-  const thread = state.threads.find(t => t.id === first);
-  if (!thread) throw new Error(`No ledger thread ${first}. Threads: ${state.threads.map(t => t.id).join(', ') || 'none'}.`);
-  const open = openQuestions(thread);
-  if (!open.length) {
-    const last = thread.questions.at(-1);
-    throw new Error(`${thread.id}${thread.status === 'done' ? ' is done and' : ''} has no open question.${last ? ` ${answeredText(last)}.` : ''}`);
-  }
-  const [, typed = '', text = ''] = /^(\S*)\s*([^]*)$/.exec(rest) ?? [], selector = typed.toLowerCase();
-  if (/^q\d+$/.test(selector)) {
-    const found = questionOf(state.threads, selector);
-    if (!found) throw new Error(`No question ${selector} in the ledger.`);
-    if (found.thread.id !== thread.id) throw new Error(`${selector} is not on ${thread.id}: it is on ${found.thread.id}.`);
-    if (found.question.answered) throw new Error(`${answeredText(found.question)}.`);
-    return finish(found, text);
-  }
-  if (open.length === 1) return finish({ thread, question: open[0] }, rest);
-  // No number as a selector: "/optchat answer t2 2 weeks" is an answer, and a guess would record it on the wrong question.
-  throw new Error(`${thread.id} has ${open.length} open questions (${open.map(q => `${q.id}: ${quote(q.text, 80)}`).join('; ')}). Name one: ${answerHint(open[0])} <answer>.`);
-}
-/** The user message /optchat answer sends: it names the thread, quotes the question, and says the ledger has it already. */
+/** The user message a board answer arrives as, once the ledger has it: it names the thread, quotes the question, gives the
+ * answer and says it is recorded already. Plain text: nothing reads it on the way in. */
 export function answerMessage(thread: Thread, q: Question, answer: string) {
-  return [`[ledger answer] My answer to ${q.id} on thread ${thread.id}${thread.status === 'done' ? ' (done)' : ''} "${quote(thread.title, 120)}":`,
+  return [`[board answer] My answer to ${q.id} on thread ${thread.id}${thread.status === 'done' ? ' (done)' : ''} "${quote(thread.title, 120)}":`,
     ...q.text.split('\n').map(line => `> ${line}`), answer,
-    '(Recorded in the ledger as resolved by /optchat answer; no ledger resolve needed. Act on it.)'].join('\n');
+    '(Sent from the OptChat board and already recorded in the ledger as resolved; no ledger resolve needed. Act on it.)'].join('\n');
 }

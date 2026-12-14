@@ -4,15 +4,6 @@ Pi shows the entries newer than the version you last saw on its next launch afte
 
 ## [Unreleased]
 
-## [0.11.7] - 2026-12-14
-
-- Thread ledger: the main agent keeps the open work as threads (status, agents, links, open questions) with a new `ledger` tool
-  (which can also `list` and `show` it), sees the open threads when new input arrives, and ends messages after background
-  work with the questions still open on that work. `spawn` tasks take a `thread`, and those runs are recorded on it as they
-  start, pause and end; a run whose session was killed shows as interrupted. `/optchat ledger` shows it. See docs/ledger.md.
-- `/optchat answer` answers an open ledger question directly: it sends the answer to the agent, naming the thread and quoting
-  the question, and records it as the user's once the agent has it. Open questions show the command that answers them.
-- Profile and ledger locks no longer fail now and then when several Pi processes take them at once.
 - `/optchat board` serves a local web board of the ledger at `http://127.0.0.1:4590/`: threads by status, live, with their
   questions, agents, links and log. Answering a question there records it as yours and delivers it into a session on the
   profile exactly once, also if no session is open yet. See docs/board.md.
@@ -20,6 +11,14 @@ Pi shows the entries newer than the version you last saw on its next launch afte
   The board: four columns, waiting times on threads that need you, a resizable thread pane with the question, its options
   and a reply box (⌘↵ answers), the activity with status changes and a "since you last looked" line, and a full-width
   thread view (`f`, Esc). The board's Memory tab opens the last memory browser snapshot.
+
+## [0.11.7] - 2026-12-14
+
+- Thread ledger: the main agent keeps the open work as threads (status, agents, links, open questions) with a new `ledger` tool
+  (which can also `list` and `show` it), sees the open threads when new input arrives, and ends messages after background
+  work with the questions still open on that work. `spawn` tasks take a `thread`, and those runs are recorded on it as they
+  start, pause and end; a run whose session was killed shows as interrupted. `/optchat ledger` shows it. See docs/ledger.md.
+- Profile and ledger locks no longer fail now and then when several Pi processes take them at once.
 
 ## [0.11.6] - 2026-11-30
 
