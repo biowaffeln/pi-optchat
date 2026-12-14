@@ -22,7 +22,9 @@ type Line =
   | { type: 'recorded'; id: string; message: string }
   | { type: 'void'; id: string; reason: string }
   | { type: 'claim'; id: string; branch: string; pid: number; machine?: string }
-  | { type: 'delivered'; id: string; branch: string; pid: number };
+  | { type: 'delivered'; id: string; branch: string; pid: number }
+  | { type: 'release'; id: string; branch: string; pid: number; reason: 'closed' | 'dropped' | 'failed' }
+  | { type: 'undeliverable'; id: string; reason: string };
 type Stamped = Line & { v: number; at: string };
 
 export interface Claim { branch: string; pid: number; machine?: string; at: string }
@@ -31,10 +33,16 @@ export interface Item {
   id: string; kind: 'answer' | 'message'; request: string; thread: string; at: string;
   question?: string; answer?: string; text?: string; to?: string; toPid?: number; machine?: string;
   recorded?: string; message?: string; void?: string; claims: Claim[];
-  /** When a session handed it to Pi, and which: final, whatever happens to that session later. */
+  /** When it was in a session's chat, and which session: final, whatever happens to that session later. */
   delivered?: string; deliveredBy?: string;
+  /** How many times Pi took it and then dropped it without it reaching the chat. */
+  dropped: number;
+  /** Set after DROP_LIMIT drops: no session tries again. The answer itself stays recorded in the ledger. */
+  undeliverable?: string;
 }
-export type ItemState = 'recording' | 'waiting' | 'delivering' | 'delivered' | 'void';
+export type ItemState = 'recording' | 'waiting' | 'delivering' | 'delivered' | 'undeliverable' | 'void';
+/** Drops after which an item is given up as undeliverable rather than sent again and again. */
+export const DROP_LIMIT = 3;
 
 const str = (v: unknown): v is string => typeof v === 'string';
 const optStr = (v: unknown) => v === undefined || str(v);
@@ -48,6 +56,8 @@ function isLine(v: unknown): v is Stamped {
     case 'void': return str(v.reason);
     case 'claim': return str(v.branch) && Number.isInteger(v.pid) && optStr(v.machine);
     case 'delivered': return str(v.branch) && Number.isInteger(v.pid);
+    case 'release': return str(v.branch) && Number.isInteger(v.pid) && (v.reason === 'closed' || v.reason === 'dropped' || v.reason === 'failed');
+    case 'undeliverable': return str(v.reason);
     default: return false;
   }
 }
@@ -72,7 +82,7 @@ export function readOutbox(profile: string): Item[] {
     if (line.type === 'answer' || line.type === 'message') {
       if (items.has(line.id)) continue;
       const { type, v: _v, ...rest } = line;
-      items.set(line.id, { ...rest, kind: type, claims: [] });
+      items.set(line.id, { ...rest, kind: type, claims: [], dropped: 0 });
       continue;
     }
     const item = items.get(line.id);
@@ -80,6 +90,12 @@ export function readOutbox(profile: string): Item[] {
     if (line.type === 'recorded') { if (!item.recorded && !item.void) { item.recorded = line.at; item.message = line.message; } }
     else if (line.type === 'void') { if (!item.recorded && !item.void) item.void = line.reason; }
     else if (line.type === 'delivered') { if (!item.delivered) { item.delivered = line.at; item.deliveredBy = line.branch; } }
+    else if (line.type === 'undeliverable') { if (!item.delivered) item.undeliverable ??= line.reason; }
+    else if (line.type === 'release') {
+      // A session that let go of its claim: it quit before the message reached the chat, Pi dropped it, or sending failed.
+      item.claims = item.claims.filter(c => !(c.branch === line.branch && c.pid === line.pid));
+      if (line.reason === 'dropped') item.dropped++;
+    }
     else item.claims.push({ branch: line.branch, pid: line.pid, ...line.machine && { machine: line.machine }, at: line.at });
   }
   return [...items.values()];
@@ -88,16 +104,17 @@ export function readOutbox(profile: string): Item[] {
 /** Whether a process recorded on `machine` still runs. One on another computer can't be checked, so it counts as running. */
 export const processAlive = (pid: number | undefined, machine: string | undefined, alive: (pid: number) => boolean = pidAlive) =>
   pid !== undefined && (machine !== undefined && machine !== machineId() ? true : alive(pid));
-/** A claim without a delivery is a session in the middle of sending it; one whose process is gone died before it handed the
- * message to Pi, so another session may take it over. A delivery, once logged, is final. */
+/** A claim without a delivery is a session in the middle of sending it, waiting for the message to reach its chat; one whose
+ * process is gone died before that, so another session may take it over. A delivery, once logged, is final. */
 const standing = (c: Claim, alive?: (pid: number) => boolean) => processAlive(c.pid, c.machine, alive);
 export function itemState(item: Item, alive?: (pid: number) => boolean): ItemState {
   if (item.void) return 'void';
   if (!item.recorded) return 'recording';
   if (item.delivered) return 'delivered';
+  if (item.undeliverable) return 'undeliverable';
   return item.claims.some(c => standing(c, alive)) ? 'delivering' : 'waiting';
 }
-const finished = (i: Item) => !!(i.delivered || i.void);
+const finished = (i: Item) => !!(i.delivered || i.void || i.undeliverable);
 
 function append(profile: string, line: Line, now: Date) {
   mkdirSync(join(profile, 'board'), { recursive: true, mode: 0o700 });
@@ -129,7 +146,10 @@ async function finish(profile: string, ledger: Ledger, item: Item, now: () => Da
   if (item.kind === 'answer') {
     const question = thread.questions.find(q => q.id === item.question);
     if (!question) return voided(`No question ${item.question} on ${item.thread}.`);
-    const ours = events.some(e => e.type === 'resolve' && e.question === item.question && e.by === 'user' && e.answer === flat(item.answer!) && e.at >= item.at);
+    // The user's resolve with this text, written after the intent, is this item's own write, unless another item for the same
+    // question is recorded already: that one made it (this intent was left behind by a failed write, then answered again).
+    const taken = readOutbox(profile).some(i => i.id !== item.id && i.kind === 'answer' && i.question === item.question && i.recorded);
+    const ours = !taken && events.some(e => e.type === 'resolve' && e.question === item.question && e.by === 'user' && e.answer === flat(item.answer!) && e.at >= item.at);
     if (!question.answered) {
       try { await ledger.apply({ type: 'resolve', question: question.id, answer: item.answer! }, 'user'); }
       catch (error) { if (error instanceof AlreadyAnswered) return voided(error.message); throw error; }
@@ -178,7 +198,18 @@ export async function submit(profile: string, request: Request, target: Target =
     }
     append(profile, line, now());
     const item = readOutbox(profile).find(i => i.id === line.id)!;
-    await finish(profile, ledger, item, now);
+    try { await finish(profile, ledger, item, now); }
+    catch (error) {
+      // The ledger write failed (a full disk, a lock that timed out). If the event landed anyway (a failure after the append),
+      // the item is finished as recorded, as a crash there would be. Otherwise the intent is voided now, so nothing can
+      // deliver it later, and the question stays open for another try.
+      try { await finish(profile, new Ledger(profile, now), item, now); } catch { /* still failing */ }
+      if (item.recorded) return item;
+      if (item.void) throw new BoardError(409, item.void);
+      const reason = `The ledger could not record it: ${error instanceof Error ? error.message : String(error)}`;
+      append(profile, { type: 'void', id: item.id, reason }, now());
+      throw new BoardError(500, `${reason}. Nothing was recorded; try again.`);
+    }
     // Delivered and refused items only serve the page's history and retries; past COMPACT_AT they are trimmed.
     compactLocked(profile, COMPACT_KEEP, COMPACT_AT);
     if (item.void) throw new BoardError(409, item.void);
@@ -225,11 +256,15 @@ export async function repair(profile: string, age = 0, now = () => new Date()) {
   });
 }
 
+/** What `deliver` says happened to a message: it reached the session's chat, or Pi dropped it before it did. */
+export type Delivery = 'arrived' | 'dropped';
+
 export interface MailboxOptions {
   /** This session's branch id. */
   branch: string;
-  /** Sends the text into the session (pi.sendUserMessage, steered). */
-  deliver: (text: string) => void;
+  /** Sends the text into the session (pi.sendUserMessage, steered) and settles once it is in the chat ('arrived') or Pi let go
+   * of it ('dropped'). Returning nothing means it is in the chat already. Throwing means it was never sent. */
+  deliver: (text: string) => void | Delivery | Promise<Delivery>;
   /** Whether the session can take input now (not closing, importing or undoing). */
   ready: () => boolean;
   warn?: (text: string) => void;
@@ -237,14 +272,22 @@ export interface MailboxOptions {
   interval?: number;
   now?: () => Date;
   alive?: (pid: number) => boolean;
+  /** How long this session waits before sending again an item Pi dropped: doubles per drop from this. */
+  backoff?: number;
 }
 
 /** The session side: watches the outbox and delivers what is meant for this session (or for nobody alive), exactly once
- * across sessions, by claiming it under the outbox lock before sending it. */
+ * across sessions. One item at a time: it is claimed under the outbox lock, sent, and logged `delivered` only once it is in
+ * the chat, so the next one is sent after the previous one really went in. A claim this session gives up (it closes first,
+ * Pi drops the message, or sending throws) is released, and the item goes to the next session that looks. */
 export class Mailbox {
   private timer?: NodeJS.Timeout;
   private running?: Promise<void>;
   private closed = false;
+  private stop!: () => void;
+  private readonly stopped = new Promise<'closed'>(resolve => { this.stop = () => resolve('closed'); });
+  /** Items this session saw dropped, and when it may try them again. */
+  private readonly retryAt = new Map<string, number>();
   constructor(private readonly profile: string, private readonly options: MailboxOptions) {}
   start() {
     const interval = this.options.interval ?? 500;
@@ -262,12 +305,13 @@ export class Mailbox {
   private now() { return this.options.now?.() ?? new Date(); }
   private eligible(item: Item) {
     const { branch, grace = GRACE_MS, alive } = this.options;
+    if ((this.retryAt.get(item.id) ?? 0) > this.now().getTime()) return false;
     if (item.to === branch || !item.to) return true;
     if (!processAlive(item.toPid, item.machine, alive)) return true;
     return this.now().getTime() - Date.parse(item.recorded ?? item.at) >= grace;
   }
   private open(item: Item) {
-    return !!item.recorded && !item.void && !item.delivered && !item.claims.some(c => standing(c, this.options.alive));
+    return !!item.recorded && !item.void && !item.delivered && !item.undeliverable && !item.claims.some(c => standing(c, this.options.alive));
   }
   /** The outbox, read again only when the file changed (size, date or inode, since compaction replaces it). */
   private cached?: { key: string; items: Item[] };
@@ -277,27 +321,45 @@ export class Mailbox {
     if (this.cached?.key !== key) this.cached = { key, items: key === 'none' ? [] : readOutbox(this.profile) };
     return this.cached.items;
   }
-  /** One look at the outbox: a stat, and a read only when it changed. */
+  private log(line: Line) { return withLock(outboxLock(this.profile), () => `board delivery by PID ${process.pid}`, () => append(this.profile, line, this.now())); }
+  /** One look at the outbox (a stat, and a read only when it changed), then at most one item sent and waited for. */
   async check() {
     if (this.closed || !this.options.ready()) return;
     const grace = this.options.grace ?? GRACE_MS;
     // Half-done intents (a server that died mid-write) are finished by whoever sees them first once they are old enough.
     if (this.items().some(i => !i.recorded && !i.void && this.now().getTime() - Date.parse(i.at) >= grace)) await repair(this.profile, grace, () => this.now());
     if (!this.items().some(i => this.open(i) && this.eligible(i))) return;
-    await withLock(outboxLock(this.profile), () => `board delivery by PID ${process.pid}`, () => {
-      if (this.closed || !this.options.ready()) return;
-      for (const item of readOutbox(this.profile).filter(i => this.open(i) && this.eligible(i))) {
-        // Claim, hand it to Pi, then log the delivery, all under the lock. A crash before the delivery is logged leaves a claim
-        // whose process is gone, which the next session takes over; once logged, no session sends it again.
-        append(this.profile, { type: 'claim', id: item.id, branch: this.options.branch, pid: process.pid, machine: machineId() }, this.now());
-        this.options.deliver(item.message!);
-        append(this.profile, { type: 'delivered', id: item.id, branch: this.options.branch, pid: process.pid }, this.now());
-      }
+    // Claimed under the lock after a fresh read, so two sessions never both take it; sent outside it, since the wait for the
+    // chat can last a whole turn.
+    const item = await withLock(outboxLock(this.profile), () => `board delivery by PID ${process.pid}`, () => {
+      if (this.closed || !this.options.ready()) return undefined;
+      const next = readOutbox(this.profile).find(i => this.open(i) && this.eligible(i));
+      if (next) append(this.profile, { type: 'claim', id: next.id, branch: this.options.branch, pid: process.pid, machine: machineId() }, this.now());
+      return next;
     });
+    if (!item) return;
+    const mine = { id: item.id, branch: this.options.branch, pid: process.pid };
+    let outcome: Delivery | 'closed';
+    try { outcome = await Promise.race([Promise.resolve(this.options.deliver(item.message!)).then(r => r ?? 'arrived'), this.stopped]); }
+    catch (error) {
+      await this.log({ type: 'release', ...mine, reason: 'failed' });
+      throw error;
+    }
+    if (outcome === 'arrived') return this.log({ type: 'delivered', ...mine });
+    if (outcome === 'closed') return this.log({ type: 'release', ...mine, reason: 'closed' });
+    // Dropped: given up after DROP_LIMIT drops (the answer is still in the ledger), else tried again later.
+    const drops = item.dropped + 1, backoff = this.options.backoff ?? 5000;
+    await this.log({ type: 'release', ...mine, reason: 'dropped' });
+    if (drops >= DROP_LIMIT) {
+      await this.log({ type: 'undeliverable', id: item.id, reason: `Pi dropped it ${drops} times before it reached the chat` });
+      this.options.warn?.(`A board ${item.kind} for ${item.thread} could not be delivered after ${drops} tries.${item.kind === 'answer' ? ' It is recorded in the ledger; tell the agent in chat.' : ''}`);
+    } else this.retryAt.set(item.id, this.now().getTime() + backoff * 2 ** (drops - 1));
   }
+  /** Stops looking. An item sent but not yet in the chat is released, so the next session sends it again. */
   async close() {
     this.closed = true;
     clearInterval(this.timer);
+    this.stop();
     await this.running;
   }
 }

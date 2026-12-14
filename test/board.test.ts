@@ -365,8 +365,9 @@ test('finished items are compacted away; open ones and recent request ids stay',
   const { dir } = await sample();
   const ledger = new Ledger(dir);
   for (let i = 0; i < 30; i++) await submit(dir, { kind: 'message', request: `m${i}`, thread: 't1', text: `msg ${i}` });
-  const s = mailbox(dir, 'b1'); await s.box.check();
-  assert.equal(s.delivered.length, 30);
+  const s = mailbox(dir, 'b1');
+  for (let i = 0; i < 30; i++) await s.box.check();
+  assert.equal(s.delivered.length, 30, 'one item per check');
   await submit(dir, { kind: 'answer', request: 'r-open', question: 'q1', answer: 'Keep it' });
   const removed = await compact(dir, { keep: 5 });
   assert.equal(removed, 25);

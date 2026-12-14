@@ -36,6 +36,7 @@ import { showMenu } from './menu.ts';
 import { ALWAYS, canonical, folderEntry, folderItem, forgetFolder, setFolder, shortFolder } from './folders.ts';
 import { planUndo, writeUndo } from './undo.ts';
 import { BoardSession } from './board/server.ts';
+import type { Delivery } from './board/outbox.ts';
 
 const binding = 'optchat.profile';
 const toggle = (prompt: string, line: string, on: boolean, after: string) => on === prompt.includes(line) ? prompt : on ? prompt.replace(after, after + line) : prompt.replace(line, '');
@@ -219,7 +220,11 @@ export default function optchat(pi: ExtensionAPI) {
     try {
       await recovery;
       // The runs close() stopped or cut off are recorded on their threads before Pi may exit.
-      await old.board?.close(); await old.children.close(); await old.ledger.settle(); flush();
+      await old.children.close(); await old.ledger.settle(); flush();
+      // After the flush, so what the board delivered is in memory; a board message still waiting in Pi's queue is released here
+      // and sent again by the next session.
+      await old.board?.close();
+      for (const settle of [...boardWaiting.values()]) settle('dropped');
       if (!pendingImport(old.dir)) {
         old.inbox.recover(old.memory);
         // Reports this session never got to deliver go into its memory as they are, so the trunk has them: the next session
@@ -389,7 +394,7 @@ export default function optchat(pi: ExtensionAPI) {
       // Not in a one-shot print or JSON run: it would take answers meant for a session that stays, and run them beside its own prompt.
       const a = active;
       if (ctx.mode === 'tui' || ctx.mode === 'rpc') a.board = new BoardSession(dir, { branch: started.info.id, warn: text => ctx.ui.notify(text, 'warning'),
-        deliver: text => pi.sendUserMessage(text, { deliverAs: 'steer', expandPromptTemplates: false }),
+        deliver: text => boardDelivery(text, () => ctx.isIdle()),
         ready: () => active === a && !stopping && !importing && !undoing && !pendingImport(dir) }).start();
     } catch (error) {
       untitle?.(); untitle = undefined; title.clear();
@@ -522,6 +527,28 @@ export default function optchat(pi: ExtensionAPI) {
     } catch (error) { ctx.ui.notify(`OptChat could not read notes from other sessions: ${errorText(error)}`, 'warning'); }
   };
   const DUPLICATE_REPORT = '(duplicate report, already delivered)';
+  // Board deliveries waiting to show up in the chat, by text (docs/board.md). One at a time: the mailbox sends the next only
+  // after this one settles.
+  const boardWaiting = new Map<string, (outcome: Delivery) => void>();
+  /** Sends a board message into the session, steered like typed input, and settles once it is in the chat, or as dropped when
+   * Pi sits idle for a while without it ever arriving (a failed prompt, another extension taking the input). */
+  const boardDelivery = (text: string, isIdle: () => boolean) => new Promise<Delivery>((resolve, reject) => {
+    const limit = Number(process.env.OPTCHAT_BOARD_DROP_MS) || 10_000;
+    let idleFor = 0;
+    const timer = setInterval(() => {
+      let idle: boolean;
+      try { idle = isIdle(); } catch { return settle('dropped'); } // a session that has gone away
+      if (!idle) idleFor = 0; else if ((idleFor += 250) >= limit) settle('dropped');
+    }, 250);
+    timer.unref();
+    const settle = (outcome: Delivery) => { clearInterval(timer); boardWaiting.delete(text); resolve(outcome); };
+    boardWaiting.set(text, settle);
+    try { pi.sendUserMessage(text, { deliverAs: 'steer', expandPromptTemplates: false }); }
+    catch (error) { clearInterval(timer); boardWaiting.delete(text); reject(error); }
+  });
+  pi.on('message_end', event => {
+    if (event.message.role === 'user') boardWaiting.get(textContent(event.message.content))?.('arrived');
+  });
   pi.on('message_end', async (event, ctx) => {
     if (!active || !runStarted) return;
     const bounded = boundedMessage(event.message);
