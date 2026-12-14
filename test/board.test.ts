@@ -502,6 +502,7 @@ test('a ledger write that fails voids the intent: a second answer is the only on
   await assert.rejects(submit(dir, { kind: 'answer', request: 'r1', question: 'q1', answer: 'Keep it' }), (e: unknown) => e instanceof BoardError && e.status === 500 && /Nothing was recorded/.test(e.message));
   chmodSync(log, 0o600);
   assert.ok(readOutbox(dir)[0].void, 'the failed intent is voided at once');
+  await assert.rejects(submit(dir, { kind: 'answer', request: 'r1', question: 'q1', answer: 'Keep it' }), (e: unknown) => e instanceof BoardError && e.status === 409, 'a retry of a voided request gets the refusal, not the item');
   assert.equal(new Ledger(dir).state().threads[0].questions[0].answered, undefined, 'and the question is still open');
   await submit(dir, { kind: 'answer', request: 'r2', question: 'q1', answer: 'Keep it' });
   const s = mailbox(dir, 'b1', { grace: 0 });
