@@ -8,7 +8,7 @@ import { Ledger, parseEvents } from '../src/ledger.ts';
 import { appendJson } from '../src/store.ts';
 import { machineId } from '../src/machine.ts';
 import { compact, finishItem, Mailbox, outboxFile, readOutbox, repair, submit, BoardError, type MailboxOptions } from '../src/board/outbox.ts';
-import { BoardServer, BoardSession, boardConfigFile, probe, readBoardConfig, target } from '../src/board/server.ts';
+import { BoardServer, BoardSession, boardConfigFile, inlineCsp, probe, readBoardConfig, target } from '../src/board/server.ts';
 import { column } from '../src/board/view.ts';
 
 // Short paths: lock sockets have a ~103-byte limit on macOS.
@@ -203,7 +203,7 @@ test('the server refuses other hosts, other origins, a missing or wrong token, a
     const state = JSON.parse((await call(port, '/api/state', { headers: { 'x-board-token': server.token } })).body);
     assert.equal(state.threads[0].questions[0].answer, 'Delete it');
     assert.equal(state.threads[0].outbox[0].state, 'waiting');
-    for (const asset of ['client.js', 'render.js', 'skin.css']) assert.equal((await call(port, `/board/${asset}`)).status, 200);
+    for (const asset of ['client.js', 'render.js', 'theme.js', 'shell.css', 'skin.css']) assert.equal((await call(port, `/board/${asset}`)).status, 200);
   } finally { await server.close(); }
 });
 
@@ -400,5 +400,42 @@ test('POSTs refuse a token in the query string', async () => {
     const res = await call(port, `/api/answer?token=${server.token}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ request: 'r1', question: 'q1', answer: 'Keep it' }) });
     assert.equal(res.status, 403);
     assert.equal(resolves(dir).length, 0);
+  } finally { await server.close(); }
+});
+
+test('the Memory tab serves the profile\'s memory browser snapshot under a CSP that allows only its own inline blocks', async () => {
+  const { dir } = await sample(), port = await freePort();
+  const server = await new BoardServer(dir, { port, sessions: async () => [] }).start();
+  const get = (path: string) => new Promise<{ status: number; csp: string; body: string }>((done, fail) => {
+    const req = httpRequest({ host: '127.0.0.1', port, path, headers: { host: `127.0.0.1:${port}` } }, res => {
+      let body = ''; res.on('data', d => { body += d; }); res.on('end', () => done({ status: res.statusCode!, csp: String(res.headers['content-security-policy'] ?? ''), body }));
+    });
+    req.on('error', fail); req.end();
+  });
+  try {
+    assert.equal((await get('/memory')).status, 404, 'no snapshot yet');
+    const html = '<style>p{}</style><p>x</p><script type="application/json" id="data">{"a":1}</script><script>console.log(1)</script>';
+    writeFileSync(join(dir, 'memory.html'), html);
+    const page = await get('/memory');
+    assert.equal(page.status, 200); assert.equal(page.body, html);
+    assert.ok(!page.body.includes(server.token), 'the snapshot carries no token');
+    assert.equal(page.csp, inlineCsp(html));
+    assert.match(page.csp, /default-src 'none'; script-src 'sha256-[^' ]+'; style-src 'sha256-[^' ]+';/, 'one hash each: the JSON block is data, not a script');
+    assert.doesNotMatch(page.csp, /unsafe-inline|connect-src/);
+    assert.equal((await call(port, '/memory', { headers: { host: 'evil.example' } })).status, 403, 'the host check holds here too');
+  } finally { await server.close(); }
+});
+
+test('a log line from the user and a status change reach the board state with their type, author and status', async () => {
+  const { dir, ledger } = await sample(), port = await freePort();
+  await ledger.apply({ type: 'note', thread: 't1', text: 'from me' }, 'user');
+  await ledger.apply({ type: 'status', thread: 't1', status: 'in-review', note: 'PR up' });
+  const server = await new BoardServer(dir, { port, sessions: async () => [] }).start();
+  try {
+    const state = JSON.parse((await call(port, '/api/state', { headers: { 'x-board-token': server.token } })).body);
+    const log = state.threads[0].log as { at: string; type: string; by: string; status?: string; text: string }[];
+    assert.deepEqual(log.at(-2), { at: log.at(-2)!.at, text: 'from me', type: 'note', by: 'user' });
+    assert.deepEqual(log.at(-1), { at: log.at(-1)!.at, text: 'status in-review: PR up', type: 'status', by: 'agent', status: 'in-review' });
+    assert.ok(state.threads[0].questions[0].asked, 'when a question was asked is in the state');
   } finally { await server.close(); }
 });

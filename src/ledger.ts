@@ -30,8 +30,11 @@ export interface Link { ref: string; label?: string }
 export interface ThreadRun { id: string; title?: string; state: RunState; started: string; ended?: string; pid?: number; machine?: string }
 export interface Thread {
   id: string; title: string; status: ThreadStatus; cwd?: string; created: string; updated: string;
-  runs: ThreadRun[]; links: Link[]; questions: Question[]; log: { at: string; text: string }[];
+  runs: ThreadRun[]; links: Link[]; questions: Question[]; log: LogLine[];
 }
+/** One line of a thread's log: what happened in words, plus the event's type and author, and for create, status and close the
+ * status it left the thread in, so a reader can draw status changes and the user's own lines apart from the rest. */
+export interface LogLine { at: string; text: string; type: LedgerEvent['type']; by: string; status?: ThreadStatus }
 /** `events`: the log's non-empty lines this state was folded from, skipped ones included, so a reader can compare it with the log's line count. */
 export interface LedgerState { version: number; events: number; updated?: string; threads: Thread[] }
 
@@ -130,7 +133,8 @@ export function fold(events: readonly LedgerEvent[], lines = events.length): Led
       }
     }
     thread.updated = e.at; updated = e.at;
-    thread.log.push({ at: e.at, text: describe(e, thread) });
+    const status = e.type === 'create' || e.type === 'status' ? e.status : e.type === 'close' ? 'done' : undefined;
+    thread.log.push({ at: e.at, text: describe(e, thread), type: e.type, by: e.by, ...status && { status } });
     if (thread.log.length > LOG_LINES) thread.log.splice(0, thread.log.length - LOG_LINES);
   }
   return { version: VERSION, events: lines, ...updated && { updated }, threads: [...threads.values()] };

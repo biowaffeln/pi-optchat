@@ -1,4 +1,4 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync, realpathSync } from 'node:fs';
 import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { basename, join } from 'node:path';
@@ -17,7 +17,7 @@ import { boardView, type Session } from './view.ts';
 export const DEFAULT_PORT = 4590;
 const HOST = '127.0.0.1';
 const BODY_BYTES = 64 * 1024;
-const ASSETS: Record<string, string> = { 'client.js': 'text/javascript', 'render.js': 'text/javascript', 'skin.css': 'text/css' };
+const ASSETS: Record<string, string> = { 'client.js': 'text/javascript', 'render.js': 'text/javascript', 'theme.js': 'text/javascript', 'shell.css': 'text/css', 'skin.css': 'text/css' };
 
 export interface BoardConfig { enabled: boolean; port?: number; token?: string; pid?: number }
 export const boardConfigFile = (profile: string) => join(profile, 'board', 'board.json');
@@ -156,6 +156,7 @@ export class BoardServer {
     if (req.method === 'POST' && origin !== undefined && !this.origins().includes(origin)) throw new BoardError(403, 'Cross-origin request refused.');
     if (url.pathname === '/api/hello') return json(res, 200, { board: 'optchat', profile: identity(this.profile), port: this.port, pid: process.pid });
     if (url.pathname === '/' && req.method === 'GET') return this.page(res);
+    if (url.pathname === '/memory' && req.method === 'GET') return this.memory(res);
     const asset = /^\/board\/([a-z]+\.(?:js|css))$/.exec(url.pathname)?.[1];
     if (asset && ASSETS[asset] && req.method === 'GET') {
       res.writeHead(200, { 'content-type': `${ASSETS[asset]}; charset=utf-8`, 'cache-control': 'no-store' });
@@ -202,6 +203,25 @@ export class BoardServer {
       'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'" });
     res.end(html);
   }
+  /** The memory browser snapshot `/optchat browse` last wrote (src/browser.ts), so the board's Memory tab has somewhere to go.
+   * Read-only, and as stale as that snapshot; it carries no token and makes no requests. */
+  private memory(res: ServerResponse) {
+    let html: string;
+    try { html = readFileSync(join(this.profile, 'memory.html'), 'utf8'); }
+    catch { throw new BoardError(404, 'No memory snapshot yet. Run /optchat browse in a session on this profile, then reload.'); }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer',
+      'content-security-policy': inlineCsp(html) });
+    res.end(html);
+  }
+}
+
+/** The CSP for a page whose scripts and styles are inline: exactly those blocks may run (by hash), nothing else may load or
+ * connect. A `<script type="application/json">` holds data, not code, so it needs no hash. */
+export function inlineCsp(html: string) {
+  const hash = (text: string) => `'sha256-${createHash('sha256').update(text).digest('base64')}'`;
+  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => hash(m[1]));
+  const styles = [...html.matchAll(/<style>([\s\S]*?)<\/style>/g)].map(m => hash(m[1]));
+  return `default-src 'none'; script-src ${scripts.join(' ') || "'none'"}; style-src ${styles.join(' ') || "'none'"}; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
 }
 
 export interface BoardSessionOptions extends Omit<MailboxOptions, 'interval'> {

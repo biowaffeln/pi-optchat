@@ -47,6 +47,10 @@ test('a thread is created, moved, asked, linked, noted and closed; the log and s
   assert.equal(closed.status, 'done');
   assert.deepEqual(closed.log.map(l => l.text), ['created (running)', 'status in-review: PR #117 up', 'asked q1: Swap Live after merge?',
     'link https://github.com/x/y/pull/117', 'link PR #117 https://github.com/x/y/pull/117', '1,198,383 games, order-identical', 'q1 answered: yes', 'closed: swapped']);
+  // Each log line also carries its event's type and author, and the status a create, status or close left, so the board can draw
+  // status changes and the user's own lines without parsing the words.
+  assert.deepEqual(closed.log.map(l => [l.type, l.by, l.status ?? '-']), [['create', 'agent', 'running'], ['status', 'agent', 'in-review'], ['ask', 'agent', '-'],
+    ['link', 'agent', '-'], ['link', 'agent', '-'], ['note', 'agent', '-'], ['resolve', 'agent', '-'], ['close', 'agent', 'done']]);
   const events = parseEvents(readFileSync(ledger.log, 'utf8'));
   assert.equal(events.length, 10, 'refused changes write nothing');
   assert.ok(events.every(e => e.v === 1 && e.by === 'agent'));
