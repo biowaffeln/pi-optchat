@@ -220,21 +220,42 @@ test('an answer steered into a running turn and still queued when the session qu
   await ledger.apply({ type: 'create', title: 'Thread A' });
   await ledger.apply({ type: 'ask', thread: 't1', text: 'Ship it?' });
   const { submit } = await import('../src/board/outbox.ts');
-  let slow = 3000;
-  const pi = await headless('rpc', { flag: 'quit', delay: () => slow });
+  let release!: () => void;
+  const gate = new Promise<void>(r => { release = r; });
+  const pi = await headless('rpc', { flag: 'quit', reply: async call => { if (call === 1) await gate; return [{ type: 'text', text: `reply ${call}` }]; } });
   const turn = pi.ask('TYPED-MESSAGE do something long').catch(() => undefined);
-  await new Promise(r => setTimeout(r, 800));
+  assert.ok(await until(() => pi.sent.length >= 1), 'the turn is in its model step');
   await submit(dir, { kind: 'answer', request: 'r1', question: 'q1', answer: 'ANSWER-ONE' });
-  assert.ok(await until(() => readOutbox(dir)[0].claims.length > 0, 3000), 'the session takes it mid-turn');
+  assert.ok(await until(() => readOutbox(dir)[0].claims.length > 0), 'the session takes it mid-turn');
   assert.equal(readOutbox(dir)[0].delivered, undefined, 'not delivered while it only sits in Pi\'s queue');
   await pi.close();
-  await turn;
-  slow = 0;
+  release(); await turn;
+  assert.equal(readOutbox(dir)[0].claims.length, 0, 'released on quit');
   const next = await headless('rpc', { flag: 'quit' });
   try {
     assert.ok(await until(() => next.sent.some(m => m.includes('You are OptChat') && m.includes('[board answer] My answer to q1'))), 'the next session delivers it');
     assert.ok(await until(() => !!readOutbox(dir)[0].delivered));
   } finally { await next.close(); }
+});
+
+test('a board message Pi never takes is logged dropped after Pi sits idle, and a message the user types meanwhile does not count as it', async () => {
+  const dir = fixture('swallowed');
+  const ledger = new Ledger(dir);
+  await ledger.apply({ type: 'create', title: 'Thread A' });
+  await ledger.apply({ type: 'ask', thread: 't1', text: 'Ship it?' });
+  const { submit } = await import('../src/board/outbox.ts');
+  const old = process.env.OPTCHAT_BOARD_DROP_MS; process.env.OPTCHAT_BOARD_DROP_MS = '1500';
+  // Another extension takes the board's input, as Pi does with a prompt that fails before the turn starts.
+  const later: ExtensionFactory = pi => { pi.on('input', event => event.text.startsWith('[board answer]') ? { action: 'handled' } : { action: 'continue' }); };
+  const pi = await headless('rpc', { flag: 'swallowed', later });
+  try {
+    await submit(dir, { kind: 'answer', request: 'r1', question: 'q1', answer: 'yes' });
+    assert.ok(await until(() => readOutbox(dir)[0].claims.length > 0));
+    await pi.ask('hello there');
+    assert.equal(readOutbox(dir)[0].delivered, undefined, 'the user\'s own message is not the board\'s');
+    assert.ok(await until(() => readOutbox(dir)[0].dropped >= 1), 'logged dropped once Pi sat idle without it');
+    assert.equal(readOutbox(dir)[0].delivered, undefined);
+  } finally { await pi.close(); if (old === undefined) delete process.env.OPTCHAT_BOARD_DROP_MS; else process.env.OPTCHAT_BOARD_DROP_MS = old; }
 });
 
 test('a board answer that arrives mid-turn is steered into that turn, not held until it ends', async () => {

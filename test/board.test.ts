@@ -636,3 +636,116 @@ test('board.json, which holds the token, stays out of the profile\'s Git checkpo
   await checkpoint(dir);
   assert.doesNotMatch(spawnSync('git', ['-C', dir, 'ls-files'], { encoding: 'utf8' }).stdout, /board\.json/);
 });
+
+test('a second item for a session busy with the first waits for it: no other session takes it through the grace fallback', async () => {
+  const { dir, ledger } = await sample();
+  await ledger.apply({ type: 'ask', thread: 't1', text: 'And the backup?' });
+  const owner = { to: 'b-a', toPid: process.pid };
+  await submit(dir, { kind: 'answer', request: 'r1', question: 'q1', answer: 'Keep it' }, owner);
+  await submit(dir, { kind: 'answer', request: 'r2', question: 'q2', answer: 'yes' }, owner);
+  let arrive!: (outcome: 'arrived') => void;
+  const sentA: string[] = [];
+  const a = new Mailbox(dir, { branch: 'b-a', ready: () => true, deliver: text => { sentA.push(text); return new Promise(r => { arrive = r; }); } });
+  const first = a.check();
+  assert.ok(await until(() => sentA.length === 1), 'A sends the first and waits for its chat');
+  const b = mailbox(dir, 'b-b', { grace: 0 });
+  await b.box.check(); await b.box.check();
+  assert.equal(b.delivered.length, 0, 'B leaves A\'s second answer alone while A is busy with the first');
+  arrive('arrived'); await first;
+  const second = a.check();
+  assert.ok(await until(() => sentA.length === 2)); arrive('arrived'); await second;
+  assert.deepEqual(readOutbox(dir).map(i => i.deliveredBy), ['b-a', 'b-a']);
+});
+
+test('a message logged dropped that lands later is marked delivered and not sent again; a second copy is a duplicate', async () => {
+  const { dir } = await sample();
+  await submit(dir, { kind: 'answer', request: 'r1', question: 'q1', answer: 'Keep it' });
+  const sent: string[] = [];
+  let now = Date.now();
+  const box = new Mailbox(dir, { branch: 'b1', ready: () => true, backoff: 1000, now: () => new Date(now), deliver: text => { sent.push(text); return 'dropped'; } });
+  await box.check();
+  assert.equal(readOutbox(dir)[0].dropped, 1);
+  assert.equal(box.arrived(sent[0]), 'board', 'the late copy is the board\'s');
+  assert.ok(await until(() => !!readOutbox(dir)[0].delivered), 'and logged delivered');
+  now += 60_000; await box.check(); await box.check();
+  assert.equal(sent.length, 1, 'no retry after it landed');
+  assert.equal(box.arrived(sent[0]), 'duplicate', 'a second copy (an old steer Pi kept) is a duplicate');
+  assert.equal(box.arrived('something the user typed'), undefined);
+});
+
+test('the same text as two items arrives twice, neither a duplicate', async () => {
+  const { dir } = await sample();
+  const pending: ((o: 'arrived') => void)[] = [], sent: string[] = [];
+  const box = new Mailbox(dir, { branch: 'b1', ready: () => true, deliver: text => { sent.push(text); return new Promise(r => { pending.push(r); }); } });
+  for (const request of ['m1', 'm2']) {
+    await submit(dir, { kind: 'message', request, thread: 't1', text: 'continue' });
+    const going = box.check();
+    assert.ok(await until(() => sent.length === pending.length && pending.length > 0 && sent.length === (request === 'm1' ? 1 : 2)));
+    assert.equal(box.arrived(sent.at(-1)!), 'board'); await going;
+  }
+  assert.deepEqual(readOutbox(dir).map(i => !!i.delivered), [true, true]);
+});
+
+test('a deliver that keeps throwing is retried with backoff and given up after the limit', async () => {
+  const { dir } = await sample();
+  await submit(dir, { kind: 'answer', request: 'r1', question: 'q1', answer: 'Keep it' });
+  let tries = 0, now = Date.now();
+  const box = new Mailbox(dir, { branch: 'b1', ready: () => true, backoff: 1000, now: () => new Date(now), deliver: () => { tries++; throw new Error('stale ctx'); } });
+  await assert.rejects(box.check(), /stale ctx/);
+  await box.check(); assert.equal(tries, 1, 'not again before the backoff');
+  now += 1000; await assert.rejects(box.check()); now += 2000; await assert.rejects(box.check());
+  assert.equal(tries, 3); assert.match(readOutbox(dir)[0].undeliverable ?? '', /3 times/);
+  now += 60_000; await box.check(); assert.equal(tries, 3, 'given up');
+});
+
+test('an undeliverable item is tried again when a session starts, or from the board', async () => {
+  const { dir } = await sample();
+  const item = await submit(dir, { kind: 'answer', request: 'r1', question: 'q1', answer: 'Keep it' });
+  for (let i = 0; i < 3; i++) appendJson(outboxFile(dir), { v: 1, at: new Date().toISOString(), type: 'release', id: item.id, branch: 'b-old', pid: 1, reason: 'dropped' });
+  appendJson(outboxFile(dir), { v: 1, at: new Date().toISOString(), type: 'undeliverable', id: item.id, reason: 'Pi dropped it 3 times' });
+  const fresh = mailbox(dir, 'b-new');
+  fresh.box.start(); await until(() => fresh.delivered.length === 1); await fresh.box.close();
+  assert.equal(fresh.delivered.length, 1, 'a session that starts gives it another go');
+  assert.ok(readOutbox(dir)[0].delivered);
+  // From the board: POST /api/retry.
+  const { dir: dir2 } = await sample(), port = await freePort();
+  const other = await submit(dir2, { kind: 'answer', request: 'r1', question: 'q1', answer: 'Keep it' });
+  appendJson(outboxFile(dir2), { v: 1, at: new Date().toISOString(), type: 'undeliverable', id: other.id, reason: 'x' });
+  const server = await new BoardServer(dir2, { port, sessions: async () => [] }).start();
+  try {
+    const json = { 'content-type': 'application/json', 'x-board-token': server.token };
+    assert.equal((await call(port, '/api/retry', { method: 'POST', headers: json, body: JSON.stringify({ request: 'x', id: other.id }) })).status, 200);
+    assert.equal(readOutbox(dir2)[0].undeliverable, undefined);
+    assert.equal((await call(port, '/api/retry', { method: 'POST', headers: json, body: JSON.stringify({ request: 'y', id: 'nope' }) })).status, 404);
+  } finally { await server.close(); }
+});
+
+test('the ledger has the answer but the outbox could not note it: not voided, finished later', async (t) => {
+  if (process.platform === 'win32' || process.getuid?.() === 0) return t.skip('needs file permissions');
+  const { dir } = await sample();
+  const apply = Ledger.prototype.apply;
+  Ledger.prototype.apply = async function (this: Ledger, ...args: Parameters<Ledger['apply']>) {
+    const result = await apply.apply(this, args);
+    chmodSync(outboxFile(dir), 0o400);
+    return result;
+  };
+  let item;
+  try { item = await submit(dir, { kind: 'answer', request: 'r1', question: 'q1', answer: 'Keep it' }); }
+  finally { Ledger.prototype.apply = apply; chmodSync(outboxFile(dir), 0o600); }
+  assert.ok(item, 'the answer is reported as recorded: the ledger has it');
+  assert.equal(readOutbox(dir)[0].void, undefined, 'never voided');
+  assert.equal(new Ledger(dir).state().threads[0].questions[0].answer, 'Keep it');
+  const s = mailbox(dir, 'b1', { grace: 0 });
+  await s.box.check(); await s.box.check();
+  assert.equal(s.delivered.length, 1, 'repaired and delivered');
+});
+
+test('a checkpoint works when .git is a file (a separate git dir)', async () => {
+  const dir = profile(), gitDir = profile();
+  spawnSync('git', ['init', '-q', `--separate-git-dir=${gitDir}`, dir]);
+  mkdirSync(join(dir, 'board')); writeFileSync(join(dir, 'board', 'board.json'), '{"token":"secret"}');
+  writeFileSync(join(dir, 'note'), 'x');
+  await checkpoint(dir);
+  const files = spawnSync('git', ['-C', dir, 'ls-files'], { encoding: 'utf8' }).stdout;
+  assert.match(files, /note/); assert.doesNotMatch(files, /board\.json/);
+});
