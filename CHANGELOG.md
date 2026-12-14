@@ -4,6 +4,8 @@ Pi shows the entries newer than the version you last saw on its next launch afte
 
 ## [Unreleased]
 
+## [0.11.8] - 2026-12-14
+
 - `/optchat board` serves a local web board of the ledger at `http://127.0.0.1:4590/`: threads by status, live, with their
   questions, agents, links and log. Answering a question there records it as yours and delivers it into a session on the
   profile exactly once, also if no session is open yet. See docs/board.md.
