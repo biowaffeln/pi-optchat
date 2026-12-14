@@ -4,6 +4,8 @@ Pi shows the entries newer than the version you last saw on its next launch afte
 
 ## [Unreleased]
 
+## [0.11.7] - 2026-12-14
+
 - Thread ledger: the main agent keeps the open work as threads (status, agents, links, open questions) with a new `ledger` tool
   (which can also `list` and `show` it), sees the open threads when new input arrives, and ends messages after background
   work with the questions still open on that work. `spawn` tasks take a `thread`, and those runs are recorded on it as they
