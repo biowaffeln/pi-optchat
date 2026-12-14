@@ -299,3 +299,33 @@ test('a session with an import in progress takes nothing from the board', async 
     assert.ok(!pi.sent.some(m => m.includes('[board answer]')));
   } finally { await pi.close(); rmSync(join(dir, 'imports'), { recursive: true }); }
 });
+
+test('a second copy of a delivered board answer (an old steer Pi kept, sent again) reaches the model only once', async () => {
+  const dir = fixture('dupe');
+  const ledger = new Ledger(dir);
+  await ledger.apply({ type: 'create', title: 'Dupe thread' });
+  await ledger.apply({ type: 'ask', thread: 't1', text: 'Ship it?' });
+  const { submit } = await import('../src/board/outbox.ts');
+  const copy = '[board answer] My answer to q1 on thread t1 "Dupe thread":\n> Ship it?\nyes\n(Sent from the OptChat board and already recorded in the ledger as resolved; no ledger resolve needed. Act on it.)';
+  let send!: (text: string) => void;
+  const later: ExtensionFactory = pi => { send = text => pi.sendUserMessage(text, { deliverAs: 'steer' }); };
+  // In the next run's first step, Pi sends the old steer again (as after an abort), and the step makes a tool call so the
+  // following call carries it.
+  const reply = async (call: number): Promise<AssistantMessage['content']> => {
+    if (call === 2) { send(copy); return [{ type: 'toolCall', id: 'c1', name: 'peers', arguments: {} }]; }
+    return [{ type: 'text', text: `reply ${call}` }];
+  };
+  await submit(dir, { kind: 'answer', request: 'r1', question: 'q1', answer: 'yes' });
+  const pi = await headless('rpc', { flag: 'dupe', later, reply });
+  try {
+    assert.ok(await until(() => !!readOutbox(dir)[0].delivered && pi.sent.length >= 1));
+    await new Promise(r => setTimeout(r, 300));
+    await pi.ask('next');
+    assert.ok(await until(() => pi.sent.length >= 3));
+    // The copy is dropped from the turn, as a duplicate report is: after "next", the model sees no board answer again.
+    const tail = pi.sent[2].slice(pi.sent[2].indexOf('"text":"next"'));
+    assert.ok(pi.sent[2].includes('"text":"next"') && pi.sent[2].includes('"toolName":"peers"'), 'the call after the tool call');
+    assert.ok(!tail.includes('[board answer]'), 'the copy is not in the turn');
+    assert.deepEqual(pi.errors, []);
+  } finally { await pi.close(); }
+});
