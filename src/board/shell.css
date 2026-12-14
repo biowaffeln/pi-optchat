@@ -1,0 +1,71 @@
+/* What the board and the memory browser share: spacing, radii, type, the neutral palette, the one accent, and the top bar.
+   The board serves this file; the memory browser inlines it, so both stay one look. Colours follow the system scheme through
+   light-dark(); the toggle in the top bar pins one by setting data-theme on <html>. */
+:root {
+  color-scheme: light dark;
+  --space-0-5: 2px; --space-1: 4px; --space-1-5: 6px; --space-2: 8px; --space-3: 12px; --space-4: 16px;
+  --space-5: 20px; --space-6: 24px; --space-8: 32px; --space-10: 40px; --space-12: 48px; --space-16: 64px;
+  --r: 6px; --r-ctl: 5px; --r-sm: 4px;
+  --font: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-serif: "Iowan Old Style", Charter, Georgia, serif;
+  --fs: 13px; --fs-sm: 12px; --fs-xs: 11.5px; --lh: 1.45;
+  --top-h: 44px; --ctl-h: 28px; --icon: 14px;
+
+  --bg: light-dark(oklch(0.99 0.002 270), oklch(0.19 0.006 275));
+  --board-bg: light-dark(oklch(0.975 0.003 270), oklch(0.165 0.005 275));
+  --surface: light-dark(oklch(1 0 0), oklch(0.215 0.007 275));
+  --sunken: light-dark(oklch(0.96 0.004 270), oklch(0.245 0.008 275));
+  --hover: light-dark(oklch(0.955 0.005 270), oklch(0.255 0.008 275));
+  --sel: light-dark(oklch(0.94 0.015 275), oklch(0.29 0.03 275));
+  --line: light-dark(oklch(0.915 0.005 270), oklch(0.28 0.008 275));
+  --line-2: light-dark(oklch(0.86 0.007 270), oklch(0.35 0.01 275));
+  --text: light-dark(oklch(0.22 0.012 275), oklch(0.94 0.004 275));
+  --text-2: light-dark(oklch(0.45 0.012 275), oklch(0.74 0.008 275));
+  --text-3: light-dark(oklch(0.6 0.01 275), oklch(0.57 0.01 275));
+  --accent: light-dark(oklch(0.52 0.14 272), oklch(0.68 0.13 272));
+  --accent-text: light-dark(oklch(0.49 0.14 272), oklch(0.76 0.11 272));
+  --on-accent: oklch(0.99 0 0);
+  --wait: var(--accent-text);
+  --top-bg: light-dark(oklch(0.993 0 0), oklch(0.2 0 0));
+  --top-line: light-dark(oklch(0.9 0 0), oklch(0.29 0 0));
+  --top-text: light-dark(oklch(0.25 0 0), oklch(0.93 0 0));
+  --top-muted: light-dark(oklch(0.5 0 0), oklch(0.68 0 0));
+  --tint: oklch(0.5 0 0 / 0.08);
+  --warn: light-dark(oklch(0.55 0.13 60), oklch(0.8 0.12 75));
+}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; font: var(--fs)/var(--lh) var(--font); font-feature-settings: "cv11", "ss01"; color: var(--text); background: var(--bg); -webkit-font-smoothing: antialiased; }
+:where(button, input, textarea) { font: inherit; color: inherit; }
+:where(button) { background: none; border: 0; padding: 0; cursor: pointer; text-align: start; }
+:where(button):active:not(:disabled) { scale: 0.96; }
+:where(button):disabled { cursor: default; opacity: 0.55; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+kbd { font: inherit; font-size: var(--fs-xs); }
+svg.i { width: var(--icon); height: var(--icon); fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+.num { font-variant-numeric: tabular-nums; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+/* top bar */
+.top { flex: none; height: var(--top-h); display: flex; align-items: center; gap: var(--space-4); padding-inline: var(--space-4); background: var(--top-bg); color: var(--top-text); box-shadow: 0 1px 0 var(--top-line); position: relative; z-index: 3; font: 13px/1.45 var(--font); }
+.brand { margin: 0; font-size: inherit; font-weight: 600; display: flex; gap: var(--space-1-5); align-items: baseline; white-space: nowrap; }
+.brand span { color: var(--top-muted); font-weight: 400; }
+.nav { display: flex; gap: var(--space-0-5); }
+.nav a, .needpill, .iconbtn { height: calc(var(--space-6) + var(--space-1)); border-radius: var(--r-ctl); display: inline-flex; align-items: center; gap: var(--space-1-5); white-space: nowrap; color: var(--top-muted); text-decoration: none; transition-property: background-color, color; transition-duration: 120ms; }
+.nav a, .needpill { padding-inline: var(--space-2); }
+.nav [aria-current="page"] { color: var(--top-text); background: var(--tint); }
+.nav [aria-disabled="true"] { opacity: 0.6; cursor: default; }
+.nav a:not([href]):not([aria-current]):hover { background: none; color: var(--top-muted); }
+.needpill b { color: var(--accent-text); font-weight: 600; }
+.nav a:hover, .needpill:hover, .iconbtn:hover { background: oklch(0.5 0 0 / 0.07); color: var(--top-text); }
+.spacer { flex: 1; }
+.iconbtn { width: calc(var(--space-6) + var(--space-1)); justify-content: center; flex: none; }
+.conn { color: var(--top-muted); font-size: var(--fs-sm); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.conn[data-state="reconnecting"], .conn[data-state="connecting"] { color: var(--warn); }
+.theme-toggle .sun { display: none; }
+:root[data-scheme="dark"] .theme-toggle .sun { display: block; }
+:root[data-scheme="dark"] .theme-toggle .moon { display: none; }
+.theme-swap *, .theme-swap *::before, .theme-swap *::after { transition: none !important; }

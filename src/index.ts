@@ -35,6 +35,8 @@ import { showModelPicker, showSettings } from './settings-page.ts';
 import { showMenu } from './menu.ts';
 import { ALWAYS, canonical, folderEntry, folderItem, forgetFolder, setFolder, shortFolder } from './folders.ts';
 import { planUndo, writeUndo } from './undo.ts';
+import { BoardSession } from './board/server.ts';
+import type { Delivery } from './board/outbox.ts';
 
 const binding = 'optchat.profile';
 const toggle = (prompt: string, line: string, on: boolean, after: string) => on === prompt.includes(line) ? prompt : on ? prompt.replace(after, after + line) : prompt.replace(line, '');
@@ -46,7 +48,7 @@ const promptFor = (prompt: string, { previousExchange, memorySearch }: ProfileCo
 interface Branch { dir: string; info: BranchInfo; release: () => Promise<void>; setStatus: (status: Record<string, unknown>) => void;
   merged: number; seen: number; length: number; changed: number }
 interface Active { name: string; session: string; dir: string; config: ProfileConfig; memory: Memory; inbox: Inbox; children: Children; usage: UsageLedger;
-  branch: Branch; compress: Compressor; ledger: Ledger }
+  branch: Branch; compress: Compressor; ledger: Ledger; board?: BoardSession }
 /** How often an open session checks whether it has been idle long enough to merge. OPTCHAT_IDLE_MS (milliseconds) overrides
  * the Merge when idle setting, for tests. */
 const idleMs = (config: ProfileConfig) => process.env.OPTCHAT_IDLE_MS ? Number(process.env.OPTCHAT_IDLE_MS) : config.idleMergeMinutes * 60_000;
@@ -219,6 +221,9 @@ export default function optchat(pi: ExtensionAPI) {
       await recovery;
       // The runs close() stopped or cut off are recorded on their threads before Pi may exit.
       await old.children.close(); await old.ledger.settle(); flush();
+      // After the flush, so what the board delivered is in memory; a board message still waiting in Pi's queue is released here
+      // and sent again by the next session.
+      await old.board?.close();
       if (!pendingImport(old.dir)) {
         old.inbox.recover(old.memory);
         // Reports this session never got to deliver go into its memory as they are, so the trunk has them: the next session
@@ -383,6 +388,13 @@ export default function optchat(pi: ExtensionAPI) {
       // Only an interactive Pi picks cut-off subagents up: a one-shot headless run would stop them again as it exits.
       if (!pendingImport(dir) && ctx.mode === 'tui') recovery = children.resumeCutOff().catch(error => ctx.ui.notify(`Resuming subagents: ${errorText(error)}`, 'error'));
       setImmediate(() => { if (active?.memory === memory && !pendingImport(dir)) for (const r of queuedReports) sendReport(r); });
+      // The board (docs/board.md): answers sent from the browser reach this session through the outbox, and this session
+      // serves the board while it is on and no other session does.
+      // Not in a one-shot print or JSON run: it would take answers meant for a session that stays, and run them beside its own prompt.
+      const a = active;
+      if (ctx.mode === 'tui' || ctx.mode === 'rpc') a.board = new BoardSession(dir, { branch: started.info.id, warn: text => ctx.ui.notify(text, 'warning'),
+        deliver: (text, signal) => boardDelivery(text, () => ctx.isIdle(), signal),
+        ready: () => active === a && !stopping && !importing && !undoing && !pendingImport(dir) }).start();
     } catch (error) {
       untitle?.(); untitle = undefined; title.clear();
       clearInterval(idleTimer); idleTimer = undefined;
@@ -514,6 +526,32 @@ export default function optchat(pi: ExtensionAPI) {
     } catch (error) { ctx.ui.notify(`OptChat could not read notes from other sessions: ${errorText(error)}`, 'warning'); }
   };
   const DUPLICATE_REPORT = '(duplicate report, already delivered)';
+  const DUPLICATE_BOARD = '(duplicate board message, already delivered)';
+  /** True while OptChat's own agent_settled work (the checkpoint) runs: Pi holds new prompts until it ends, so that time is not
+   * Pi sitting idle with a board message it dropped. */
+  let settling = false;
+  /** Sends a board message into the session, steered like typed input. The mailbox learns that it arrived from message_end
+   * (below); this only watches for Pi sitting idle for a while without it (a failed prompt, another extension taking the
+   * input), and then settles 'dropped'. A copy that still lands later is noted as delivered by the mailbox. */
+  const boardDelivery = (text: string, isIdle: () => boolean, signal: AbortSignal) => new Promise<Delivery>(resolve => {
+    const limit = Number(process.env.OPTCHAT_BOARD_DROP_MS) || 10_000;
+    let idleFor = 0;
+    const timer = setInterval(() => {
+      let idle: boolean;
+      try { idle = isIdle() && !settling; } catch { return done(); } // a session that has gone away
+      if (!idle) idleFor = 0; else if ((idleFor += 250) >= limit) done();
+    }, 250);
+    timer.unref();
+    const done = () => { clearInterval(timer); resolve('dropped'); };
+    signal.addEventListener('abort', () => clearInterval(timer), { once: true });
+    pi.sendUserMessage(text, { deliverAs: 'steer', expandPromptTemplates: false });
+  });
+  /** User messages that are a second copy of a board message (an old steer Pi kept after an abort, sent again). */
+  const boardDuplicates = new WeakSet<object>();
+  pi.on('message_end', event => {
+    if (event.message.role !== 'user' || !active?.board) return;
+    if (active.board.mailbox.arrived(textContent(event.message.content)) === 'duplicate') boardDuplicates.add(event.message);
+  });
   pi.on('message_end', async (event, ctx) => {
     if (!active || !runStarted) return;
     const bounded = boundedMessage(event.message);
@@ -532,6 +570,8 @@ export default function optchat(pi: ExtensionAPI) {
     } else if (message.role === 'user') {
       try {
         const text = textContent(message.content);
+        // A board message that arrived twice: the copy is dropped, as for reports below.
+        if (boardDuplicates.has(event.message)) return { message: { ...message, content: DUPLICATE_BOARD } };
         // A report is shown as our custom message, or sent as plain text before the first run has a prompt to reuse.
         if (bounded.role === 'custom' && bounded.customType === REPORT_TYPE || reports.some(r => !r.batch && r.text === text)) {
           // A report sent again after a lost steer can still arrive twice (Pi kept the old steer after an abort): drop the extra copy.
@@ -620,6 +660,10 @@ export default function optchat(pi: ExtensionAPI) {
   };
   pi.on('turn_end', (_event, ctx) => collectUsage(ctx));
   pi.on('agent_settled', async (_event, ctx) => {
+    settling = true;
+    try { await settled(ctx); } finally { settling = false; }
+  });
+  const settled = async (ctx: ExtensionContext) => {
     collectUsage(ctx);
     try { flush(); active?.inbox.dropReturned(); } catch (error) { fault = errorText(error); ctx.ui.notify(fault, 'error'); }
     // A report steered into this run that never reached it (Esc or a dequeue cleared Pi's queue) is sent again, now as its own turn.
@@ -640,7 +684,7 @@ export default function optchat(pi: ExtensionAPI) {
       }).catch(error => ctx.ui.notify(`Local checkpoint failed: ${errorText(error)}`, 'error'));
       await checkpoints;
     }
-  });
+  };
   registerReportRenderer(pi); registerNoteRenderer(pi);
   const [zoom, date] = memoryTools(() => required().memory, id => required().children.transcript(id) ?? otherTranscript(required().dir, id));
   pi.registerTool(zoom); pi.registerTool(date);
@@ -824,6 +868,13 @@ export default function optchat(pi: ExtensionAPI) {
       ctx.ui.notify(ledgerReport(a.ledger.state(), { all: action === 'ledger all' }), 'info');
       return;
     }
+    if (action === 'board' || action.startsWith('board ')) {
+      const a = required();
+      if (!a.board) throw new Error(ctx.mode === 'tui' || ctx.mode === 'rpc' ? 'The board is not ready yet; try again in a moment.' : 'The board needs an interactive or RPC session: a one-shot run would stop serving it as it exits.');
+      const { text, url } = await a.board.command(action.slice('board'.length).trim());
+      if (url && ctx.mode === 'tui') execFile(isWindows ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open', [url], () => {});
+      ctx.ui.notify(text, 'info'); return;
+    }
     if (action === 'model') return pickModel(ctx, 'compactor');
     if (action === 'agents model') return pickModel(ctx, 'subagent');
     if (action === 'agents' || action === 'usage' || action === 'activity') return inspect(ctx, action);
@@ -839,7 +890,7 @@ export default function optchat(pi: ExtensionAPI) {
       if (ctx.hasUI) execFile(isWindows ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open', [file], error => { if (error && (!isWindows || error.code === 'ENOENT')) ctx.ui.notify(`Open ${file}`, 'info'); });
       ctx.ui.notify(file, 'info'); return;
     }
-    if (action) throw new Error('Use /optchat [profile|settings|model|agents|usage|activity|ledger|instructions|browse|import|undo|forget folder].');
+    if (action) throw new Error('Use /optchat [profile|settings|model|agents|usage|activity|ledger|board|instructions|browse|import|undo|forget folder].');
   };
   /** Takes back the user's last message and the reply to it (src/undo.ts), and puts the message back in the editor. */
   const undo = async (ctx: ExtensionCommandContext) => {
@@ -907,7 +958,7 @@ export default function optchat(pi: ExtensionAPI) {
     handler: async (_args, ctx) => { try { await undo(ctx); } catch (error) { ctx.ui.notify(errorText(error), 'error'); } },
   });
   pi.registerCommand('optchat', { description: 'OptChat profiles, settings, models, agents, ledger, instructions, memory browser, and imports',
-    getArgumentCompletions: prefix => ['profile', 'settings', 'model', 'agents', 'agents model', 'usage', 'activity', 'ledger', 'ledger all', 'instructions', 'browse', 'merge', 'import', 'undo', 'forget folder'].filter(s => s.startsWith(prefix)).map(value => ({ value, label: value })),
+    getArgumentCompletions: prefix => ['profile', 'settings', 'model', 'agents', 'agents model', 'usage', 'activity', 'ledger', 'ledger all', 'board', 'board stop', 'instructions', 'browse', 'merge', 'import', 'undo', 'forget folder'].filter(s => s.startsWith(prefix)).map(value => ({ value, label: value })),
     handler: async (args, ctx) => { try { await command(args, ctx); } catch (error) { ctx.ui.notify(errorText(error), 'error'); } },
   });
 }

@@ -143,7 +143,11 @@ tool:
   the questions still open on the threads it is about, each with its id and
   your recommendation (ledger list if the status message no longer shows
   them), and say how many other questions wait elsewhere rather than
-  repeating them all.`;
+  repeating them all.
+- A user message starting "[board answer]" came from the OptChat board: the
+  question it quotes is already recorded as resolved, so don't resolve it
+  again; act on the answer (tell the subagent waiting on it, if one is). An
+  answer the user gives in plain chat still needs ledger resolve from you.`;
 export const VIEW_DOC = `The view: the whole chat between OptChat and the user, oldest first, inside
 <chat> tags, as one-line summaries. Each line is
 

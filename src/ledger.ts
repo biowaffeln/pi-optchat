@@ -22,15 +22,22 @@ export const RECORDED_RUN_STATES: readonly RunState[] = ['running', 'paused', 'c
 export const LOG_LINES = 30;
 const VERSION = 1;
 
-export interface Question { id: string; text: string; recommendation?: string; options?: string[]; asked: string; answered?: string; answer?: string }
+/** `answeredBy`: the `by` of the resolve event, `user` for an answer from the board. Logs from before it was kept fold the same way, since every event has a `by`. */
+export interface Question { id: string; text: string; recommendation?: string; options?: string[]; asked: string; answered?: string; answer?: string; answeredBy?: string }
 export interface Link { ref: string; label?: string }
 /** `pid`: the process whose session runs it, so a reader can tell a run whose session died from one still going. `machine`: the
  * computer that process runs on (see machineId), since a pid means nothing on another one; runs recorded without it are taken as this one's. */
 export interface ThreadRun { id: string; title?: string; state: RunState; started: string; ended?: string; pid?: number; machine?: string }
 export interface Thread {
   id: string; title: string; status: ThreadStatus; cwd?: string; created: string; updated: string;
-  runs: ThreadRun[]; links: Link[]; questions: Question[]; log: { at: string; text: string }[];
+  runs: ThreadRun[]; links: Link[]; questions: Question[]; log: LogLine[];
+  /** Set when a question was answered after the thread's status was last set (create, status, close), so a reader can tell a
+   * needs-user thread the user has answered without the capped log. */
+  answeredSinceStatus?: true;
 }
+/** One line of a thread's log: what happened in words, plus the event's type and author, and for create, status and close the
+ * status it left the thread in, so a reader can draw status changes and the user's own lines apart from the rest. */
+export interface LogLine { at: string; text: string; type: LedgerEvent['type']; by: string; status?: ThreadStatus }
 /** `events`: the log's non-empty lines this state was folded from, skipped ones included, so a reader can compare it with the log's line count. */
 export interface LedgerState { version: number; events: number; updated?: string; threads: Thread[] }
 
@@ -106,15 +113,15 @@ export function fold(events: readonly LedgerEvent[], lines = events.length): Led
       threads.set(e.thread, thread);
     } else {
       if (!thread) continue;
-      if (e.type === 'status') thread.status = e.status;
-      else if (e.type === 'close') thread.status = 'done';
+      if (e.type === 'status') { thread.status = e.status; delete thread.answeredSinceStatus; }
+      else if (e.type === 'close') { thread.status = 'done'; delete thread.answeredSinceStatus; }
       else if (e.type === 'ask') {
         if (questionOf(threads.values(), e.question)) continue;
         thread.questions.push({ id: e.question, text: e.text, ...e.recommendation && { recommendation: e.recommendation }, ...e.options?.length && { options: e.options }, asked: e.at });
       } else if (e.type === 'resolve') {
         const question = thread.questions.find(q => q.id === e.question);
         if (!question || question.answered) continue;
-        question.answered = e.at; question.answer = e.answer;
+        question.answered = e.at; question.answer = e.answer; question.answeredBy = e.by; thread.answeredSinceStatus = true;
       } else if (e.type === 'link') {
         const link = thread.links.find(l => l.ref === e.ref);
         if (link) { if (e.label) link.label = e.label; } else thread.links.push({ ref: e.ref, ...e.label && { label: e.label } });
@@ -129,7 +136,8 @@ export function fold(events: readonly LedgerEvent[], lines = events.length): Led
       }
     }
     thread.updated = e.at; updated = e.at;
-    thread.log.push({ at: e.at, text: describe(e, thread) });
+    const status = e.type === 'create' || e.type === 'status' ? e.status : e.type === 'close' ? 'done' : undefined;
+    thread.log.push({ at: e.at, text: describe(e, thread), type: e.type, by: e.by, ...status && { status } });
     if (thread.log.length > LOG_LINES) thread.log.splice(0, thread.log.length - LOG_LINES);
   }
   return { version: VERSION, events: lines, ...updated && { updated }, threads: [...threads.values()] };
@@ -154,6 +162,12 @@ export type Change =
   | { type: 'close'; thread: string; note?: string };
 
 const clean = (text: string | undefined) => text?.replace(/\s+/g, ' ').trim() || undefined;
+
+/** A resolve of a question that has its answer already: the tool turns it into a harmless reply, the board into a refusal. */
+export class AlreadyAnswered extends Error {
+  constructor(readonly question: Question) { super(`${question.id} was already answered${question.answeredBy ? ` by ${who(question.answeredBy)}` : ''}: ${question.answer}`); }
+}
+const who = (by: string) => by === 'user' ? 'the user' : by === 'optchat' ? 'OptChat' : `the ${by}`;
 
 /** One profile's ledger. Writes go through one queue per process and the profile's ledger lock across processes. */
 export class Ledger {
@@ -218,7 +232,7 @@ export class Ledger {
       case 'resolve': {
         const found = questionOf(state.threads, change.question);
         if (!found) throw new Error(`No question ${change.question}.`);
-        if (found.question.answered) throw new Error(`${change.question} was already answered: ${found.question.answer}`);
+        if (found.question.answered) throw new AlreadyAnswered(found.question);
         event = { ...base, thread: found.thread.id, type: 'resolve', question: change.question, answer: need(change.answer, 'The answer') };
         break;
       }
@@ -325,7 +339,13 @@ export function ledgerBlock(state: LedgerState, render: Render = {}) {
     parts.push(text); size += text.length + 1;
   }
   const rest = open.slice(i);
-  if (rest.length) parts.push(`+${rest.length} more open: ${rest.map(brief).join(', ')}. ledger list shows them all.`);
+  if (rest.length) {
+    // The pointer stays within the budget too: ids that don't fit are counted instead of named.
+    const named: string[] = [], room = Math.max(200, BLOCK_CHARS - size - 60);
+    for (const t of rest) { const id = brief(t); if (named.join(', ').length + id.length + 2 > room) break; named.push(id); }
+    const others = rest.length - named.length;
+    parts.push(`+${rest.length} more open: ${named.join(', ')}${others ? `${named.length ? ', ' : ''}and ${others} more` : ''}. ledger list shows them all.`);
+  }
   return parts.join('\n');
 }
 /** Every open thread in short, then how many are done: the ledger tool's `list`. */
@@ -391,6 +411,36 @@ export const ledgerTool = (ledger: () => Ledger) => ({ name: 'ledger', label: 'T
       if (!thread) throw new Error(`No ledger thread ${args.thread}. Threads: ${l.state().threads.map(t => t.id).join(', ') || 'none'}.`);
       return result(renderThread(thread, { full: true }));
     }
-    return result(renderThread(await l.apply(toChange(args as LedgerArgs & { action: WriteAction }), 'agent')));
+    // A question the user answered on the board is resolved already; resolving it again changes nothing and is no error.
+    try { return result(renderThread(await l.apply(toChange(args as LedgerArgs & { action: WriteAction }), 'agent'))); }
+    catch (error) { if (error instanceof AlreadyAnswered && error.question.answeredBy === 'user') return result(`${error.message}. Nothing changed.`); throw error; }
   },
 });
+
+// Answers the user gives on the board (docs/board.md).
+
+/** How long since `iso`, roughly: "45m", "13h", "2d 4h". */
+export function waited(iso: string, now = new Date()) {
+  const minutes = Math.floor((now.getTime() - Date.parse(iso)) / 60_000);
+  if (minutes < 1) return 'under a minute';
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h`;
+  return `${Math.floor(hours / 24)}d${hours % 24 ? ` ${hours % 24}h` : ''}`;
+}
+/** An answer typed as an option's label (any case) or, failing that, its number is that option; anything else is the answer as
+ * typed. The label goes first: with options 3, 5 and 10, "3" is the option "3", not the third one. */
+export function answerChoice(q: Question, text: string) {
+  const options = q.options ?? [], trimmed = text.trim();
+  const label = options.find(o => o.toLowerCase() === trimmed.toLowerCase());
+  if (label !== undefined) return label;
+  if (/^\d+$/.test(trimmed) && Number(trimmed) >= 1 && Number(trimmed) <= options.length) return options[Number(trimmed) - 1];
+  return trimmed;
+}
+/** The user message a board answer arrives as, once the ledger has it: it names the thread, quotes the question, gives the
+ * answer and says it is recorded already. Plain text: nothing reads it on the way in. */
+export function answerMessage(thread: Thread, q: Question, answer: string) {
+  return [`[board answer] My answer to ${q.id} on thread ${thread.id}${thread.status === 'done' ? ' (done)' : ''} "${quote(thread.title, 120)}":`,
+    ...q.text.split('\n').map(line => `> ${line}`), answer,
+    '(Sent from the OptChat board and already recorded in the ledger as resolved; no ledger resolve needed. Act on it.)'].join('\n');
+}

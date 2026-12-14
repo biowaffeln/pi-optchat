@@ -4,6 +4,14 @@ Pi shows the entries newer than the version you last saw on its next launch afte
 
 ## [Unreleased]
 
+- `/optchat board` serves a local web board of the ledger at `http://127.0.0.1:4590/`: threads by status, live, with their
+  questions, agents, links and log. Answering a question there records it as yours and delivers it into a session on the
+  profile exactly once, also if no session is open yet. See docs/board.md.
+- The board and the memory browser (`/optchat browse`) share one look, light or dark following the system, with a toggle.
+  The board: four columns, waiting times on threads that need you, a resizable thread pane with the question, its options
+  and a reply box (⌘↵ answers), the activity with status changes and a "since you last looked" line, and a full-width
+  thread view (`f`, Esc). The board's Memory tab opens the last memory browser snapshot.
+
 ## [0.11.7] - 2026-12-14
 
 - Thread ledger: the main agent keeps the open work as threads (status, agents, links, open questions) with a new `ledger` tool

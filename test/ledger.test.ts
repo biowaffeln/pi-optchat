@@ -40,13 +40,17 @@ test('a thread is created, moved, asked, linked, noted and closed; the log and s
   const resolved = await ledger.apply({ type: 'resolve', question: 'q1', answer: 'yes' });
   assert.equal(resolved.questions[0].answer, 'yes');
   assert.deepEqual(resolved.links, [{ ref: 'https://github.com/x/y/pull/117', label: 'PR #117' }], 'one link per ref, the label updated');
-  await assert.rejects(ledger.apply({ type: 'resolve', question: 'q1', answer: 'no' }), /already answered: yes/);
+  await assert.rejects(ledger.apply({ type: 'resolve', question: 'q1', answer: 'no' }), /already answered by the agent: yes/);
   await assert.rejects(ledger.apply({ type: 'note', thread: 't9', text: 'x' }), /No ledger thread t9/);
   await assert.rejects(ledger.apply({ type: 'note', thread: 't1', text: '  ' }), /The note is required/);
   const closed = await ledger.apply({ type: 'close', thread: 't1', note: 'swapped' });
   assert.equal(closed.status, 'done');
   assert.deepEqual(closed.log.map(l => l.text), ['created (running)', 'status in-review: PR #117 up', 'asked q1: Swap Live after merge?',
     'link https://github.com/x/y/pull/117', 'link PR #117 https://github.com/x/y/pull/117', '1,198,383 games, order-identical', 'q1 answered: yes', 'closed: swapped']);
+  // Each log line also carries its event's type and author, and the status a create, status or close left, so the board can draw
+  // status changes and the user's own lines without parsing the words.
+  assert.deepEqual(closed.log.map(l => [l.type, l.by, l.status ?? '-']), [['create', 'agent', 'running'], ['status', 'agent', 'in-review'], ['ask', 'agent', '-'],
+    ['link', 'agent', '-'], ['link', 'agent', '-'], ['note', 'agent', '-'], ['resolve', 'agent', '-'], ['close', 'agent', 'done']]);
   const events = parseEvents(readFileSync(ledger.log, 'utf8'));
   assert.equal(events.length, 10, 'refused changes write nothing');
   assert.ok(events.every(e => e.v === 1 && e.by === 'agent'));
