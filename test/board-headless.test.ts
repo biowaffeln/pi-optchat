@@ -29,7 +29,7 @@ after(() => {
 });
 
 /** A headless Pi (print or RPC) whose model answers "OK to: <prompt>" and records what each call was sent. */
-async function headless(mode: 'print' | 'rpc', options: { flag?: string; bound?: string; later?: ExtensionFactory } = {}) {
+async function headless(mode: 'print' | 'rpc', options: { flag?: string; bound?: string; later?: ExtensionFactory; delay?: () => number } = {}) {
   const dir = mkdtempSync(join(root, 's-'));
   const sent: string[] = [], errors: string[] = [];
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models.json'), refreshOnCreate: false });
@@ -43,7 +43,9 @@ async function headless(mode: 'print' | 'rpc', options: { flag?: string; bound?:
       const message: AssistantMessage = { role: 'assistant', content: [{ type: 'text', text: `OK to: ${prompt}` }],
         api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(), stopReason: 'stop', usage: emptyUsage() };
       const stream = createAssistantMessageEventStream();
-      queueMicrotask(() => { stream.push({ type: 'start', partial: message }); stream.push({ type: 'done', reason: 'stop', message }); stream.end(); });
+      const reply = () => { stream.push({ type: 'start', partial: message }); stream.push({ type: 'done', reason: 'stop', message }); stream.end(); };
+      const delay = options.delay?.() ?? 0;
+      if (delay) setTimeout(reply, delay); else queueMicrotask(reply);
       return stream;
     },
   });
@@ -187,4 +189,46 @@ test('the same board message twice reaches the model twice', async () => {
       assert.ok(await until(() => calls() > before), `${request} reaches the model`);
     }
   } finally { await pi.close(); delete process.env.OPTCHAT_BOARD_PORT; }
+});
+
+test('two answers waiting when a session opens both reach the model, one after the other', async () => {
+  const dir = fixture('two');
+  const ledger = new Ledger(dir);
+  await ledger.apply({ type: 'create', title: 'Thread A' });
+  await ledger.apply({ type: 'ask', thread: 't1', text: 'Ship it?' });
+  await ledger.apply({ type: 'ask', thread: 't1', text: 'Tag it?' });
+  const { submit } = await import('../src/board/outbox.ts');
+  await submit(dir, { kind: 'answer', request: 'r1', question: 'q1', answer: 'ANSWER-ONE' });
+  await submit(dir, { kind: 'answer', request: 'r2', question: 'q2', answer: 'ANSWER-TWO' });
+  const pi = await headless('rpc', { flag: 'two' });
+  try {
+    const main = () => pi.sent.filter(m => m.includes('You are OptChat'));
+    assert.ok(await until(() => main().some(m => m.includes('ANSWER-ONE')) && main().some(m => m.includes('ANSWER-TWO'))), 'both answers reach the model');
+    assert.ok(await until(() => readOutbox(dir).every(i => i.delivered)), 'both are marked delivered once they are in the chat');
+    assert.deepEqual(readOutbox(dir).map(i => i.claims.length), [1, 1]);
+    assert.deepEqual(pi.errors, []);
+  } finally { await pi.close(); }
+});
+
+test('an answer steered into a running turn and still queued when the session quits is delivered by the next session', async () => {
+  const dir = fixture('quit');
+  const ledger = new Ledger(dir);
+  await ledger.apply({ type: 'create', title: 'Thread A' });
+  await ledger.apply({ type: 'ask', thread: 't1', text: 'Ship it?' });
+  const { submit } = await import('../src/board/outbox.ts');
+  let slow = 3000;
+  const pi = await headless('rpc', { flag: 'quit', delay: () => slow });
+  const turn = pi.ask('TYPED-MESSAGE do something long').catch(() => undefined);
+  await new Promise(r => setTimeout(r, 800));
+  await submit(dir, { kind: 'answer', request: 'r1', question: 'q1', answer: 'ANSWER-ONE' });
+  assert.ok(await until(() => readOutbox(dir)[0].claims.length > 0, 3000), 'the session takes it mid-turn');
+  assert.equal(readOutbox(dir)[0].delivered, undefined, 'not delivered while it only sits in Pi\'s queue');
+  await pi.close();
+  await turn;
+  slow = 0;
+  const next = await headless('rpc', { flag: 'quit' });
+  try {
+    assert.ok(await until(() => next.sent.some(m => m.includes('You are OptChat') && m.includes('[board answer] My answer to q1'))), 'the next session delivers it');
+    assert.ok(await until(() => !!readOutbox(dir)[0].delivered));
+  } finally { await next.close(); }
 });
